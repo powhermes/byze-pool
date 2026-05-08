@@ -1,0 +1,116 @@
+# Byze External Pool Provisioning
+
+This directory provisions an external pool stack without modifying core daemon files.
+
+## What this deployment provides
+
+- A dedicated external deployment directory for pool infrastructure.
+- A Byze submission sidecar (`byze-signing-sidecar`) that accepts candidate block hex and submits through daemon RPC.
+- A custom lightweight Python Stratum adapter for non-standard Byze flow.
+- Redis + Postgres services for pool software state.
+- Environment-driven limits to reduce overload during miner spikes.
+- API-key gate for block submission endpoint.
+
+## Important compatibility note
+
+Byze mainnet requires quantum block signatures (XMSS + SPHINCS+). This sidecar supports:
+
+1. `submitblocksigned` (preferred, if available in your running daemon)
+2. `signblock` then `submitblock` (fallback if available)
+
+If neither RPC exists on the running daemon binary, sidecar returns HTTP 501 for block submission so unsigned blocks are never sent blindly.
+
+## Layout
+
+- `docker-compose.yml` - external services stack
+- `sidecar/` - FastAPI service for block submission
+- `scripts/start.sh` - start stack
+- `scripts/stop.sh` - stop stack
+- `scripts/healthcheck.sh` - quick status check
+- `.env.example` - environment variables template
+
+## Quick start (without Docker)
+
+1. Copy env template:
+
+```bash
+cd infrastructure/byze-pool
+cp .env.example .env
+```
+
+2. Fill `.env` with your daemon RPC settings.
+   - Set a strong `SIDECAR_API_KEY`.
+
+3. Start services:
+
+```bash
+./scripts/setup-venv.sh
+./scripts/start-sidecar.sh
+./scripts/start-stratum-adapter.sh
+```
+
+4. Health check:
+
+```bash
+./scripts/healthcheck.sh
+./scripts/healthcheck-stratum-adapter.sh
+```
+
+If you have Docker installed later, you can still use:
+
+```bash
+./scripts/start.sh
+```
+
+## Pool integration
+
+Configure your pool software's "block found" callback to call:
+
+- `POST http://127.0.0.1:${SIDECAR_PORT:-8085}/submit-candidate`
+
+with JSON body:
+
+```json
+{
+  "block_hex": "<full_block_hex>"
+}
+```
+
+The sidecar returns daemon RPC result and reject reason text if present.
+
+Include header:
+
+- `X-Pool-Api-Key: <SIDECAR_API_KEY>`
+
+## Custom lightweight Stratum adapter
+
+The adapter listens on `STRATUM_PORT` (default `3333`) and supports a small method set:
+
+- `mining.subscribe`
+- `mining.authorize`
+- `mining.get_job` (custom convenience method)
+- `mining.submit` with params `[worker_name, full_block_hex]`
+
+Notes:
+
+- This is intentionally Byze-specific and lightweight for non-standard chain behavior.
+- It does not emulate every legacy Stratum edge case.
+- `mining.submit` delegates block acceptance to sidecar `/submit-candidate` to preserve quantum-signature safety.
+
+## Nginx integration with existing frontend
+
+If your UI is already served by Nginx (e.g. `pool.byze.org`), add:
+
+- `location /api/pool/healthz` (public) -> proxies to sidecar `/healthz`
+- `location /api/pool/submit-candidate` (restricted) -> localhost-only + proxies to sidecar `/submit-candidate`
+
+Use `scripts/install-nginx-route.sh` to append a ready-made snippet into `/etc/nginx/sites-available/pool.byze.org`.
+
+## Overload controls included
+
+- Uvicorn request concurrency cap (`SIDECAR_LIMIT_CONCURRENCY`)
+- Uvicorn max requests per worker (`SIDECAR_LIMIT_MAX_REQUESTS`)
+- Redis max memory policy
+- DB container resource caps (adjust in compose as needed)
+
+For miner-join bursts, still enforce connection limits in your Stratum layer and ramp users in stages.

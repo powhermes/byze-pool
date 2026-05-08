@@ -1,0 +1,57 @@
+services:
+  byze-signing-sidecar:
+    build:
+      context: ./sidecar
+    container_name: byze-signing-sidecar
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${SIDECAR_PORT:-8085}:8085"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+
+  redis:
+    image: redis:7-alpine
+    container_name: byze-pool-redis
+    command:
+      - redis-server
+      - --save
+      - "60"
+      - "1000"
+      - --maxmemory
+      - "512mb"
+      - --maxmemory-policy
+      - "allkeys-lru"
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6380}:6379"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 768M
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: byze-pool-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-byzepool}"
+      POSTGRES_USER: "${POSTGRES_USER:-byzepool}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-change_me}"
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - byze_pool_postgres:/var/lib/postgresql/data
+    deploy:
+      resources:
+        limits:
+          cpus: "2.00"
+          memory: 2G
+
+volumes:
+  byze_pool_postgres:
