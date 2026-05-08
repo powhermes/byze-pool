@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Byze Pool Status</title>
+  <link rel="stylesheet" href="/pool/assets/styles.css">
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <h1>Byze Pool</h1>
+      <p class="subtle">Stability-first public status</p>
+    </header>
+
+    <section class="card">
+      <div class="row">
+        <span>API Health</span>
+        <span id="api-health" class="badge warn">checking</span>
+      </div>
+      <div class="row">
+        <span>Chain</span>
+        <span id="chain-value">-</span>
+      </div>
+      <div class="row">
+        <span>Daemon Height</span>
+        <span id="height-value">-</span>
+      </div>
+      <div class="row">
+        <span>Stratum Endpoint</span>
+        <span id="stratum-value">pool.byze.org:3333</span>
+      </div>
+      <div class="row">
+        <span>Last Updated</span>
+        <span id="updated-value">-</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Connect Miner</h2>
+      <pre id="config-snippet">URL: stratum+tcp://pool.byze.org:3333
+WALLET: your_wallet.worker1
+PASS: x</pre>
+    </section>
+
+    <section class="card">
+      <h2>Notes</h2>
+      <ul>
+        <li>Fixed share difficulty is enabled for initial stability.</li>
+        <li>Per-IP and per-wallet limits are enforced server-side.</li>
+        <li>Candidate block submission is handled by the sidecar only.</li>
+      </ul>
+    </section>
+  </main>
+
+  <script src="/pool/assets/app.js"></script>
+</body>
+</html>

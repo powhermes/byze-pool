@@ -49,11 +49,41 @@ cp .env.example .env
 ./scripts/start-stratum-adapter.sh
 ```
 
+Optional (recommended for production): install Stratum adapter as a `systemd` service:
+
+```bash
+sudo ./scripts/install-stratum-adapter-systemd.sh
+sudo systemctl restart byze-stratum-adapter.service
+sudo systemctl status byze-stratum-adapter.service --no-pager
+```
+
+Also install sidecar as `systemd`:
+
+```bash
+sudo ./scripts/install-sidecar-systemd.sh
+sudo systemctl restart byze-sidecar.service
+sudo systemctl status byze-sidecar.service --no-pager
+```
+
+Start both together:
+
+```bash
+sudo systemctl restart byze-sidecar.service byze-stratum-adapter.service
+sudo systemctl status byze-sidecar.service byze-stratum-adapter.service --no-pager
+```
+
 4. Health check:
 
 ```bash
 ./scripts/healthcheck.sh
 ./scripts/healthcheck-stratum-adapter.sh
+```
+
+For `systemd` logs:
+
+```bash
+sudo journalctl -u byze-sidecar.service -f
+sudo journalctl -u byze-stratum-adapter.service -f
 ```
 
 If you have Docker installed later, you can still use:
@@ -106,11 +136,29 @@ If your UI is already served by Nginx (e.g. `pool.byze.org`), add:
 
 Use `scripts/install-nginx-route.sh` to append a ready-made snippet into `/etc/nginx/sites-available/pool.byze.org`.
 
+To serve a lightweight public status webpage at `/pool` without replacing your existing frontend root routes:
+
+```bash
+sudo bash ./scripts/deploy-web-assets.sh
+sudo bash ./scripts/install-nginx-web-route.sh
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+The page will be served from `web/` and polls `/api/pool/healthz`.
+
 ## Overload controls included
 
 - Uvicorn request concurrency cap (`SIDECAR_LIMIT_CONCURRENCY`)
 - Uvicorn max requests per worker (`SIDECAR_LIMIT_MAX_REQUESTS`)
 - Redis max memory policy
 - DB container resource caps (adjust in compose as needed)
+- Stratum total miner cap (`STRATUM_MAX_CLIENTS`, default `100`)
+- Stratum per-IP cap (`STRATUM_MAX_CONNECTIONS_PER_IP`, default `3`)
+- Stratum per-wallet worker cap (`STRATUM_MAX_WORKERS_PER_WALLET`, default `5`)
+- Aggressive read + handshake timeouts (`STRATUM_READ_TIMEOUT_SECONDS`, `STRATUM_HANDSHAKE_TIMEOUT_SECONDS`)
+- Per-connection message-rate limiter (`STRATUM_MAX_MESSAGES_PER_WINDOW`, `STRATUM_MESSAGE_WINDOW_SECONDS`)
+- Fixed initial share difficulty (`STRATUM_FIXED_SHARE_DIFFICULTY`) for stability-first rollout
+- Socket line-size limit (`STRATUM_SOCKET_READ_LIMIT`) to reduce flood/oversized payload pressure
 
 For miner-join bursts, still enforce connection limits in your Stratum layer and ramp users in stages.

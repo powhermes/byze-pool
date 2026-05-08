@@ -9,7 +9,7 @@ if [[ ! -f "${SITE_CONF}" ]]; then
   exit 1
 fi
 
-if rg -n "/api/pool/healthz|/api/pool/submit-candidate" "${SITE_CONF}" >/dev/null; then
+if grep -nE "/api/pool/healthz|/api/pool/submit-candidate" "${SITE_CONF}" >/dev/null; then
   echo "Pool API routes already appear present in ${SITE_CONF}; skipping."
   exit 0
 fi
@@ -20,18 +20,32 @@ trap 'rm -f "${TMP_FILE}"' EXIT
 # Insert snippet before TLS server's closing brace.
 awk -v snippet="${SNIPPET_SOURCE}" '
   BEGIN {
-    inserted=0
+    n=0
     while ((getline line < snippet) > 0) {
       s = s line "\n"
     }
     close(snippet)
   }
   {
-    if (!inserted && $0 ~ /^}$/) {
-      printf "\n%s\n", s
-      inserted=1
+    n += 1
+    lines[n] = $0
+  }
+  END {
+    last_close = 0
+    for (i = 1; i <= n; i++) {
+      if (lines[i] ~ /^}$/) {
+        last_close = i
+      }
     }
-    print $0
+    if (last_close == 0) {
+      for (i = 1; i <= n; i++) print lines[i]
+      printf "\n%s\n", s
+      next
+    }
+    for (i = 1; i < last_close; i++) print lines[i]
+    printf "\n%s\n", s
+    print lines[last_close]
+    for (i = last_close + 1; i <= n; i++) print lines[i]
   }
 ' "${SITE_CONF}" > "${TMP_FILE}"
 

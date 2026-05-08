@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import asyncio
 import json
+import logging
 import os
 import secrets
 import time
@@ -34,6 +35,11 @@ class ClientState:
     subscribed: bool = False
     authorized: bool = False
     worker: str = ""
+    wallet: str = ""
+    ip: str = ""
+    connected_at: float = 0.0
+    window_started_at: float = 0.0
+    msg_count_in_window: int = 0
 
 
 class ByzeStratumAdapter:
@@ -44,11 +50,25 @@ class ByzeStratumAdapter:
     """
 
     def __init__(self) -> None:
+        logging.basicConfig(
+            level=getattr(logging, env_str("STRATUM_LOG_LEVEL", "INFO").upper(), logging.INFO),
+            format="%(asctime)s %(levelname)s [stratum] %(message)s",
+        )
+        self.logger = logging.getLogger("byze-stratum-adapter")
+
         self.bind_host = env_str("STRATUM_BIND_HOST", "0.0.0.0")
         self.bind_port = env_int("STRATUM_PORT", 3333)
-        self.max_clients = env_int("STRATUM_MAX_CLIENTS", 200)
+        self.max_clients = env_int("STRATUM_MAX_CLIENTS", 100)
+        self.max_connections_per_ip = env_int("STRATUM_MAX_CONNECTIONS_PER_IP", 3)
+        self.max_workers_per_wallet = env_int("STRATUM_MAX_WORKERS_PER_WALLET", 5)
         self.max_submit_len = env_int("STRATUM_MAX_SUBMIT_LEN", 4_000_000)
         self.job_refresh_seconds = env_float("STRATUM_JOB_REFRESH_SECONDS", 15.0)
+        self.read_timeout_seconds = env_float("STRATUM_READ_TIMEOUT_SECONDS", 30.0)
+        self.handshake_timeout_seconds = env_float("STRATUM_HANDSHAKE_TIMEOUT_SECONDS", 20.0)
+        self.max_messages_per_window = env_int("STRATUM_MAX_MESSAGES_PER_WINDOW", 30)
+        self.message_window_seconds = env_float("STRATUM_MESSAGE_WINDOW_SECONDS", 1.0)
+        self.fixed_share_difficulty = env_float("STRATUM_FIXED_SHARE_DIFFICULTY", 1024.0)
+        self.socket_read_limit = env_int("STRATUM_SOCKET_READ_LIMIT", 16384)
 
         self.sidecar_url = env_str("SIDEcar_URL", "").strip() or env_str(
             "SIDECAR_URL", f"http://127.0.0.1:{env_int('SIDECAR_PORT', 8085)}"
@@ -62,7 +82,59 @@ class ByzeStratumAdapter:
         self.clients: Dict[asyncio.StreamWriter, ClientState] = {}
         self.current_job: Dict[str, Any] = {}
         self.job_counter = 0
-        self.client_sem = asyncio.Semaphore(self.max_clients)
+        self.ip_connections: Dict[str, int] = {}
+        self.wallet_workers: Dict[str, int] = {}
+
+    @staticmethod
+    def _peer_ip(peer: Any) -> str:
+        if isinstance(peer, tuple) and peer:
+            return str(peer[0])
+        return "unknown"
+
+    @staticmethod
+    def _wallet_from_worker(worker: str) -> str:
+        value = worker.strip()
+        if not value:
+            return "unknown"
+        return value.split(".", 1)[0]
+
+    def _allow_message(self, state: ClientState) -> bool:
+        now = time.monotonic()
+        if now - state.window_started_at > self.message_window_seconds:
+            state.window_started_at = now
+            state.msg_count_in_window = 0
+        state.msg_count_in_window += 1
+        return state.msg_count_in_window <= self.max_messages_per_window
+
+    def _track_ip_connect(self, ip: str) -> bool:
+        next_count = self.ip_connections.get(ip, 0) + 1
+        if next_count > self.max_connections_per_ip:
+            return False
+        self.ip_connections[ip] = next_count
+        return True
+
+    def _track_ip_disconnect(self, ip: str) -> None:
+        count = self.ip_connections.get(ip, 0)
+        if count <= 1:
+            self.ip_connections.pop(ip, None)
+            return
+        self.ip_connections[ip] = count - 1
+
+    def _track_wallet_authorize(self, wallet: str) -> bool:
+        next_count = self.wallet_workers.get(wallet, 0) + 1
+        if next_count > self.max_workers_per_wallet:
+            return False
+        self.wallet_workers[wallet] = next_count
+        return True
+
+    def _track_wallet_disconnect(self, wallet: str) -> None:
+        if not wallet:
+            return
+        count = self.wallet_workers.get(wallet, 0)
+        if count <= 1:
+            self.wallet_workers.pop(wallet, None)
+            return
+        self.wallet_workers[wallet] = count - 1
 
     async def call_byze_rpc(self, method: str, params: Optional[list[Any]] = None) -> Dict[str, Any]:
         payload = {"jsonrpc": "1.0", "id": "byze-stratum-adapter", "method": method, "params": params or []}
@@ -103,6 +175,18 @@ class ByzeStratumAdapter:
             return {"ok": False, "status": resp.status_code, "error": resp.text}
         return {"ok": True, "status": resp.status_code, "result": resp.json()}
 
+    async def send_json(self, writer: asyncio.StreamWriter, payload: Dict[str, Any]) -> None:
+        writer.write((json.dumps(payload) + "\n").encode("utf-8"))
+        await writer.drain()
+
+    async def reject_and_close(self, writer: asyncio.StreamWriter, reason: str) -> None:
+        try:
+            await self.send_json(writer, {"id": None, "result": None, "error": reason})
+        except Exception:
+            pass
+        writer.close()
+        await writer.wait_closed()
+
     async def broadcast_notify(self) -> None:
         if not self.current_job:
             return
@@ -116,8 +200,8 @@ class ByzeStratumAdapter:
             if not st.authorized:
                 continue
             try:
-                writer.write((json.dumps(msg) + "\n").encode("utf-8"))
-                await writer.drain()
+                await self.send_json(writer, {"id": None, "method": "mining.set_difficulty", "params": [self.fixed_share_difficulty]})
+                await self.send_json(writer, msg)
             except Exception:
                 dead.append(writer)
         for writer in dead:
@@ -129,7 +213,7 @@ class ByzeStratumAdapter:
                 await self.refresh_job()
                 await self.broadcast_notify()
             except Exception as exc:
-                print(f"[stratum] job refresh failed: {exc}")
+                self.logger.error("job refresh failed: %s", exc)
             await asyncio.sleep(self.job_refresh_seconds)
 
     async def handle_submit(self, params: list[Any]) -> Dict[str, Any]:
@@ -144,65 +228,142 @@ class ByzeStratumAdapter:
         return res
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        async with self.client_sem:
-            state = ClientState(extranonce1=secrets.token_hex(4))
-            self.clients[writer] = state
-            peer = writer.get_extra_info("peername")
-            print(f"[stratum] client connected: {peer}")
-            try:
-                while True:
-                    raw = await reader.readline()
-                    if not raw:
-                        break
-                    try:
-                        req = json.loads(raw.decode("utf-8").strip())
-                    except Exception:
-                        continue
+        peer = writer.get_extra_info("peername")
+        ip = self._peer_ip(peer)
 
-                    req_id = req.get("id")
-                    method = req.get("method")
-                    params = req.get("params", [])
+        if len(self.clients) >= self.max_clients:
+            self.logger.warning("reject client %s: max clients reached (%s)", peer, self.max_clients)
+            await self.reject_and_close(writer, "server at max client capacity")
+            return
+        if not self._track_ip_connect(ip):
+            self.logger.warning("reject client %s: per-ip limit reached (%s)", peer, self.max_connections_per_ip)
+            await self.reject_and_close(writer, "per-ip connection limit reached")
+            return
 
-                    if method == "mining.subscribe":
-                        state.subscribed = True
-                        result = [[["mining.notify", state.extranonce1]], state.extranonce1, 4]
-                        resp = {"id": req_id, "result": result, "error": None}
-                    elif method == "mining.authorize":
-                        state.authorized = True
-                        state.worker = str(params[0]) if params else "unknown"
-                        resp = {"id": req_id, "result": True, "error": None}
-                        if self.current_job:
-                            notify = {
-                                "id": None,
-                                "method": "mining.notify",
-                                "params": [self.current_job["job_id"], self.current_job, True],
-                            }
-                            writer.write((json.dumps(notify) + "\n").encode("utf-8"))
-                    elif method == "mining.get_job":
-                        resp = {"id": req_id, "result": self.current_job, "error": None}
-                    elif method == "mining.submit":
+        state = ClientState(
+            extranonce1=secrets.token_hex(4),
+            ip=ip,
+            connected_at=time.monotonic(),
+            window_started_at=time.monotonic(),
+        )
+        self.clients[writer] = state
+        self.logger.info("client connected: peer=%s active=%d ip_active=%d", peer, len(self.clients), self.ip_connections.get(ip, 0))
+        try:
+            while True:
+                try:
+                    raw = await asyncio.wait_for(reader.readline(), timeout=self.read_timeout_seconds)
+                except asyncio.TimeoutError:
+                    self.logger.warning("client read timeout: peer=%s timeout=%.1fs", peer, self.read_timeout_seconds)
+                    break
+
+                if not raw:
+                    break
+                if len(raw) >= self.socket_read_limit:
+                    self.logger.warning("oversized message from peer=%s len=%d", peer, len(raw))
+                    break
+                if not self._allow_message(state):
+                    self.logger.warning("rate-limited peer=%s max=%d/%.1fs", peer, self.max_messages_per_window, self.message_window_seconds)
+                    break
+
+                try:
+                    req = json.loads(raw.decode("utf-8").strip())
+                except Exception:
+                    self.logger.warning("invalid json from peer=%s", peer)
+                    await self.send_json(writer, {"id": None, "result": None, "error": "invalid json"})
+                    continue
+
+                if state.connected_at and (not state.subscribed) and (time.monotonic() - state.connected_at > self.handshake_timeout_seconds):
+                    self.logger.warning("handshake timeout for peer=%s", peer)
+                    break
+
+                req_id = req.get("id")
+                method = req.get("method")
+                params = req.get("params", [])
+
+                if method == "mining.subscribe":
+                    state.subscribed = True
+                    result = [[["mining.notify", state.extranonce1]], state.extranonce1, 4]
+                    resp = {"id": req_id, "result": result, "error": None}
+                elif method == "mining.authorize":
+                    if not state.subscribed:
+                        resp = {"id": req_id, "result": False, "error": "subscribe required before authorize"}
+                    else:
+                        worker = str(params[0]) if params else "unknown"
+                        wallet = self._wallet_from_worker(worker)
+                        if not self._track_wallet_authorize(wallet):
+                            self.logger.warning("wallet limit reject: peer=%s wallet=%s", peer, wallet)
+                            resp = {"id": req_id, "result": False, "error": "wallet worker limit reached"}
+                        else:
+                            state.authorized = True
+                            state.worker = worker
+                            state.wallet = wallet
+                            resp = {"id": req_id, "result": True, "error": None}
+                            await self.send_json(
+                                writer,
+                                {"id": None, "method": "mining.set_difficulty", "params": [self.fixed_share_difficulty]},
+                            )
+                            if self.current_job:
+                                notify = {
+                                    "id": None,
+                                    "method": "mining.notify",
+                                    "params": [self.current_job["job_id"], self.current_job, True],
+                                }
+                                await self.send_json(writer, notify)
+                elif method == "mining.get_job":
+                    resp = {"id": req_id, "result": self.current_job, "error": None}
+                elif method == "mining.submit":
+                    if not state.authorized:
+                        resp = {"id": req_id, "result": False, "error": "authorize required"}
+                    else:
                         submit_res = await self.handle_submit(params)
                         ok = submit_res.get("ok", False)
+                        worker_name = str(params[0]) if params else state.worker
+                        if ok:
+                            self.logger.info("candidate forwarded: peer=%s wallet=%s worker=%s", peer, state.wallet, worker_name)
+                        else:
+                            self.logger.warning(
+                                "invalid candidate: peer=%s wallet=%s worker=%s reason=%s",
+                                peer,
+                                state.wallet,
+                                worker_name,
+                                submit_res.get("error"),
+                            )
                         resp = {"id": req_id, "result": ok, "error": None if ok else submit_res.get("error")}
-                    else:
-                        resp = {"id": req_id, "result": None, "error": f"unsupported method: {method}"}
+                else:
+                    resp = {"id": req_id, "result": None, "error": f"unsupported method: {method}"}
 
-                    writer.write((json.dumps(resp) + "\n").encode("utf-8"))
-                    await writer.drain()
-            except Exception as exc:
-                print(f"[stratum] client error {peer}: {exc}")
-            finally:
-                self.clients.pop(writer, None)
-                writer.close()
-                await writer.wait_closed()
-                print(f"[stratum] client disconnected: {peer}")
+                await self.send_json(writer, resp)
+        except Exception as exc:
+            self.logger.error("client error peer=%s: %s", peer, exc)
+        finally:
+            self.clients.pop(writer, None)
+            self._track_ip_disconnect(state.ip)
+            if state.wallet:
+                self._track_wallet_disconnect(state.wallet)
+            writer.close()
+            await writer.wait_closed()
+            self.logger.info("client disconnected: peer=%s active=%d", peer, len(self.clients))
 
     async def run(self) -> None:
-        await self.refresh_job()
+        try:
+            await self.refresh_job()
+        except Exception as exc:
+            # Stability-first boot: keep service alive even if daemon RPC is
+            # temporarily unavailable during startup.
+            self.logger.error("initial job refresh failed (continuing in retry mode): %s", exc)
         asyncio.create_task(self.job_loop())
-        server = await asyncio.start_server(self.handle_client, self.bind_host, self.bind_port)
+        server = await asyncio.start_server(
+            self.handle_client, self.bind_host, self.bind_port, limit=self.socket_read_limit
+        )
         addrs = ", ".join(str(sock.getsockname()) for sock in (server.sockets or []))
-        print(f"[stratum] listening on {addrs}")
+        self.logger.info(
+            "listening on %s max_clients=%d per_ip=%d per_wallet=%d fixed_diff=%.2f",
+            addrs,
+            self.max_clients,
+            self.max_connections_per_ip,
+            self.max_workers_per_wallet,
+            self.fixed_share_difficulty,
+        )
         async with server:
             await server.serve_forever()
 

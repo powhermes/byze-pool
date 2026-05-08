@@ -1,0 +1,24 @@
+[Unit]
+Description=Byze Stratum Adapter (stability-first)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=byze
+Group=byze
+WorkingDirectory=/home/byze/byze-pool
+EnvironmentFile=/home/byze/byze-pool/.env
+ExecStart=/home/byze/byze-pool/.venv/bin/python3 /home/byze/byze-pool/stratum-adapter/adapter.py
+Restart=always
+RestartSec=2
+StartLimitIntervalSec=60
+StartLimitBurst=20
+KillMode=mixed
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

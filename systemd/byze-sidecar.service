@@ -1,0 +1,24 @@
+[Unit]
+Description=Byze Signing Sidecar
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=byze
+Group=byze
+WorkingDirectory=/home/byze/byze-pool
+EnvironmentFile=/home/byze/byze-pool/.env
+ExecStart=/bin/bash -lc '/home/byze/byze-pool/.venv/bin/uvicorn sidecar.app:app --app-dir /home/byze/byze-pool --host 127.0.0.1 --port ${SIDECAR_PORT:-8085} --workers ${SIDECAR_WORKERS:-1} --limit-concurrency ${SIDECAR_LIMIT_CONCURRENCY:-64} --limit-max-requests ${SIDECAR_LIMIT_MAX_REQUESTS:-2000}'
+Restart=always
+RestartSec=2
+StartLimitIntervalSec=60
+StartLimitBurst=20
+KillMode=mixed
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
