@@ -64,6 +64,10 @@ class ByzeStratumAdapter:
         self.max_submit_len = env_int("STRATUM_MAX_SUBMIT_LEN", 4_000_000)
         self.job_refresh_seconds = env_float("STRATUM_JOB_REFRESH_SECONDS", 15.0)
         self.read_timeout_seconds = env_float("STRATUM_READ_TIMEOUT_SECONDS", 30.0)
+        # After mining.authorize, native miners may stay silent for a long time while
+        # hashing; the subscribe/handshake timeout must not apply to that idle period.
+        # 0 = wait indefinitely for the next line (mining.submit, etc.).
+        self.authorized_read_timeout_seconds = env_float("STRATUM_AUTHORIZED_READ_TIMEOUT_SECONDS", 0.0)
         self.handshake_timeout_seconds = env_float("STRATUM_HANDSHAKE_TIMEOUT_SECONDS", 20.0)
         self.max_messages_per_window = env_int("STRATUM_MAX_MESSAGES_PER_WINDOW", 30)
         self.message_window_seconds = env_float("STRATUM_MESSAGE_WINDOW_SECONDS", 1.0)
@@ -265,10 +269,23 @@ class ByzeStratumAdapter:
         self.logger.info("client connected: peer=%s active=%d ip_active=%d", peer, len(self.clients), self.ip_connections.get(ip, 0))
         try:
             while True:
+                timeout = (
+                    self.authorized_read_timeout_seconds
+                    if state.authorized
+                    else self.read_timeout_seconds
+                )
                 try:
-                    raw = await asyncio.wait_for(reader.readline(), timeout=self.read_timeout_seconds)
+                    if timeout and timeout > 0:
+                        raw = await asyncio.wait_for(reader.readline(), timeout=timeout)
+                    else:
+                        raw = await reader.readline()
                 except asyncio.TimeoutError:
-                    self.logger.warning("client read timeout: peer=%s timeout=%.1fs", peer, self.read_timeout_seconds)
+                    self.logger.warning(
+                        "client read timeout: peer=%s authorized=%s timeout=%s",
+                        peer,
+                        state.authorized,
+                        timeout if timeout and timeout > 0 else "disabled",
+                    )
                     break
 
                 if not raw:
