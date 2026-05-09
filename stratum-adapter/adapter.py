@@ -309,6 +309,40 @@ class ByzeStratumAdapter:
                                     "params": [self.current_job["job_id"], self.current_job, True],
                                 }
                                 await self.send_json(writer, notify)
+                elif method == "login":
+                    login_params = params if isinstance(params, dict) else {}
+                    worker = str(login_params.get("login", "unknown"))
+                    wallet = self._wallet_from_worker(worker)
+
+                    if not self._track_wallet_authorize(wallet):
+                        self.logger.warning("wallet limit reject: peer=%s wallet=%s", peer, wallet)
+                        resp = {"id": req_id, "result": None, "error": "wallet worker limit reached"}
+                    else:
+                        state.subscribed = True
+                        state.authorized = True
+                        state.worker = worker
+                        state.wallet = wallet
+
+                        job = {
+                            "job_id": self.current_job.get("job_id", "job-0"),
+                            "height": self.current_job.get("height"),
+                            "target": "ffffffff",
+                            "algo": "rx/0",
+                            "blob": json.dumps(self.current_job, separators=(",", ":"), sort_keys=True).encode("utf-8").hex(),
+                        }
+
+                        self.logger.info("xmrig login accepted: peer=%s wallet=%s worker=%s", peer, wallet, worker)
+
+                        resp = {
+                            "id": req_id,
+                            "result": {
+                                "id": state.extranonce1,
+                                "job": job,
+                                "status": "OK",
+                            },
+                            "error": None,
+                        }
+
                 elif method == "mining.get_job":
                     resp = {"id": req_id, "result": self.current_job, "error": None}
                 elif method == "mining.submit":
