@@ -7,8 +7,8 @@ import secrets
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -55,6 +55,9 @@ class ClientState:
     connected_at: float = 0.0
     window_started_at: float = 0.0
     msg_count_in_window: int = 0
+    stratum_difficulty: float = 1024.0
+    vardiff_share_times: List[float] = field(default_factory=list)
+    vardiff_last_tune: float = 0.0
 
 
 class ByzeStratumAdapter:
@@ -86,8 +89,16 @@ class ByzeStratumAdapter:
         self.handshake_timeout_seconds = env_float("STRATUM_HANDSHAKE_TIMEOUT_SECONDS", 20.0)
         self.max_messages_per_window = env_int("STRATUM_MAX_MESSAGES_PER_WINDOW", 30)
         self.message_window_seconds = env_float("STRATUM_MESSAGE_WINDOW_SECONDS", 1.0)
-        self.fixed_share_difficulty = env_float("STRATUM_FIXED_SHARE_DIFFICULTY", 1024.0)
+        self.initial_share_difficulty = env_float("STRATUM_FIXED_SHARE_DIFFICULTY", 1024.0)
         self.socket_read_limit = env_int("STRATUM_SOCKET_READ_LIMIT", 16384)
+        self.vardiff_enabled = env_str("STRATUM_VARDIFF_ENABLE", "1").strip().lower() not in ("0", "false", "no")
+        self.vardiff_target_spm = env_float("STRATUM_VARDIFF_TARGET_SHARES_PER_MIN", 12.0)
+        self.vardiff_window_seconds = env_float("STRATUM_VARDIFF_WINDOW_SECONDS", 90.0)
+        self.vardiff_retarget_seconds = env_float("STRATUM_VARDIFF_RETARGET_SECONDS", 45.0)
+        self.vardiff_min = max(1.0, env_float("STRATUM_VARDIFF_MIN", 1.0))
+        self.vardiff_max = max(self.vardiff_min, env_float("STRATUM_VARDIFF_MAX", 524288.0))
+        self.vardiff_up_factor = env_float("STRATUM_VARDIFF_UP_FACTOR", 1.5)
+        self.vardiff_down_factor = env_float("STRATUM_VARDIFF_DOWN_FACTOR", 1.0 / 1.5)
 
         self.sidecar_url = env_str("SIDEcar_URL", "").strip() or env_str(
             "SIDECAR_URL", f"http://127.0.0.1:{env_int('SIDECAR_PORT', 8085)}"
@@ -116,6 +127,43 @@ class ByzeStratumAdapter:
         self.job_counter = 0
         self.ip_connections: Dict[str, int] = {}
         self.wallet_workers: Dict[str, int] = {}
+
+    async def maybe_adjust_vardiff(self, writer: asyncio.StreamWriter, state: ClientState) -> None:
+        if not self.vardiff_enabled:
+            return
+        now = time.monotonic()
+        if now - state.vardiff_last_tune < self.vardiff_retarget_seconds:
+            return
+        state.vardiff_last_tune = now
+        w = max(1.0, self.vardiff_window_seconds)
+        recent = [t for t in state.vardiff_share_times if now - t <= w]
+        spm = len(recent) / (w / 60.0)
+        target = max(0.1, self.vardiff_target_spm)
+        old = float(state.stratum_difficulty)
+        new = old
+        if spm > target * 1.25:
+            new = min(old * self.vardiff_up_factor, self.vardiff_max)
+        elif spm < target * 0.65:
+            new = max(old * self.vardiff_down_factor, self.vardiff_min)
+        new_i, old_i = int(new), int(old)
+        if new_i != old_i:
+            state.stratum_difficulty = float(max(new_i, int(self.vardiff_min)))
+            self.logger.info(
+                "vardiff peer=%s wallet=%s spm=%.2f target=%.2f difficulty %s -> %s",
+                state.ip,
+                state.wallet,
+                spm,
+                target,
+                old_i,
+                int(state.stratum_difficulty),
+            )
+            try:
+                await self.send_json(
+                    writer,
+                    {"id": None, "method": "mining.set_difficulty", "params": [state.stratum_difficulty]},
+                )
+            except Exception as exc:
+                self.logger.warning("vardiff set_difficulty failed: %s", exc)
 
     @staticmethod
     def _peer_ip(peer: Any) -> str:
@@ -232,7 +280,10 @@ class ByzeStratumAdapter:
             if not st.authorized:
                 continue
             try:
-                await self.send_json(writer, {"id": None, "method": "mining.set_difficulty", "params": [self.fixed_share_difficulty]})
+                await self.send_json(
+                    writer,
+                    {"id": None, "method": "mining.set_difficulty", "params": [st.stratum_difficulty]},
+                )
                 await self.send_json(writer, msg)
             except Exception:
                 dead.append(writer)
@@ -269,6 +320,7 @@ class ByzeStratumAdapter:
         if not job:
             return {"ok": False, "error": "no active job"}
 
+        sd = float(state.stratum_difficulty)
         ok_hdr, hdr_reason = header_matches_job(header, job)
         if not ok_hdr:
             self.db.insert_share(
@@ -279,7 +331,7 @@ class ByzeStratumAdapter:
                 int(job.get("height") or 0),
                 struct.unpack_from("<I", header, 76)[0],
                 "0" * 64,
-                self.fixed_share_difficulty,
+                sd,
                 False,
                 False,
                 f"stale_or_bad_header:{hdr_reason}",
@@ -300,7 +352,7 @@ class ByzeStratumAdapter:
         nonce = struct.unpack_from("<I", header, 76)[0]
         net_le = target_le_from_gbt_hex(target_hex)
         net_be = target_be_from_gbt_hex(target_hex)
-        share_le, share_be = share_targets(target_hex, float(self.fixed_share_difficulty))
+        share_le, share_be = share_targets(target_hex, sd)
 
         hit_share = hash_meets_target_le(rxh, share_le) or hash_meets_target_be(rxh, share_be)
         hit_block = hash_meets_target_le(rxh, net_le) or hash_meets_target_be(rxh, net_be)
@@ -318,7 +370,7 @@ class ByzeStratumAdapter:
                 height,
                 nonce,
                 hhex,
-                float(self.fixed_share_difficulty),
+                sd,
                 False,
                 False,
                 "below_share_target",
@@ -334,7 +386,7 @@ class ByzeStratumAdapter:
                 height,
                 nonce,
                 hhex,
-                float(self.fixed_share_difficulty),
+                sd,
                 False,
                 True,
                 None,
@@ -358,7 +410,7 @@ class ByzeStratumAdapter:
                 height,
                 nonce,
                 hhex,
-                float(self.fixed_share_difficulty),
+                sd,
                 True,
                 False,
                 res.get("error", "sidecar_error"),
@@ -377,7 +429,7 @@ class ByzeStratumAdapter:
                 height,
                 nonce,
                 hhex,
-                float(self.fixed_share_difficulty),
+                sd,
                 True,
                 False,
                 f"submitblock rejected: {submit_result}",
@@ -408,7 +460,7 @@ class ByzeStratumAdapter:
             height,
             nonce,
             hhex,
-            float(self.fixed_share_difficulty),
+            sd,
             True,
             True,
             None,
@@ -451,6 +503,8 @@ class ByzeStratumAdapter:
             ip=ip,
             connected_at=time.monotonic(),
             window_started_at=time.monotonic(),
+            stratum_difficulty=float(self.initial_share_difficulty),
+            vardiff_last_tune=time.monotonic(),
         )
         self.clients[writer] = state
         self.logger.info("client connected: peer=%s active=%d ip_active=%d", peer, len(self.clients), self.ip_connections.get(ip, 0))
@@ -519,7 +573,7 @@ class ByzeStratumAdapter:
                             resp = {"id": req_id, "result": True, "error": None}
                             await self.send_json(
                                 writer,
-                                {"id": None, "method": "mining.set_difficulty", "params": [self.fixed_share_difficulty]},
+                                {"id": None, "method": "mining.set_difficulty", "params": [state.stratum_difficulty]},
                             )
                             if self.current_job:
                                 notify = {
@@ -572,6 +626,11 @@ class ByzeStratumAdapter:
                         ok = submit_res.get("ok", False)
                         worker_name = str(params[0]) if params else state.worker
                         if ok:
+                            now_m = time.monotonic()
+                            state.vardiff_share_times.append(now_m)
+                            keep = self.vardiff_window_seconds * 3
+                            state.vardiff_share_times = [t for t in state.vardiff_share_times if now_m - t <= keep]
+                            await self.maybe_adjust_vardiff(writer, state)
                             if submit_res.get("share"):
                                 self.logger.info(
                                     "share accepted: peer=%s wallet=%s worker=%s",
@@ -667,12 +726,13 @@ class ByzeStratumAdapter:
         )
         addrs = ", ".join(str(sock.getsockname()) for sock in (stratum_server.sockets or []))
         self.logger.info(
-            "stratum listening on %s max_clients=%d per_ip=%d per_wallet=%d fixed_diff=%.2f pool_fee=%.4f%% db=%s",
+            "stratum listening on %s max_clients=%d per_ip=%d per_wallet=%d initial_diff=%.2f vardiff=%s pool_fee=%.4f%% db=%s",
             addrs,
             self.max_clients,
             self.max_connections_per_ip,
             self.max_workers_per_wallet,
-            self.fixed_share_difficulty,
+            self.initial_share_difficulty,
+            "on" if self.vardiff_enabled else "off",
             self.pool_fee_percent,
             getattr(self.db, "path", ""),
         )
