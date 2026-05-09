@@ -225,7 +225,22 @@ class ByzeStratumAdapter:
         if len(block_hex) > self.max_submit_len:
             return {"ok": False, "error": "block_hex too large"}
         res = await self.submit_candidate_to_sidecar(block_hex)
-        return res
+        if not res.get("ok"):
+            return res
+
+        # Sidecar payload shape:
+        # {"path":"signblock+submitblock|submitblocksigned","result":<submitblock_result>}
+        # submitblock_result is null/None on acceptance, otherwise reject reason string.
+        payload = res.get("result", {})
+        submit_result = payload.get("result")
+        accepted = submit_result in (None, "")
+        return {
+            "ok": accepted,
+            "status": res.get("status"),
+            "path": payload.get("path"),
+            "submit_result": submit_result,
+            "error": None if accepted else f"submitblock rejected: {submit_result}",
+        }
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
@@ -353,14 +368,22 @@ class ByzeStratumAdapter:
                         ok = submit_res.get("ok", False)
                         worker_name = str(params[0]) if params else state.worker
                         if ok:
-                            self.logger.info("candidate forwarded: peer=%s wallet=%s worker=%s", peer, state.wallet, worker_name)
+                            self.logger.info(
+                                "candidate accepted: peer=%s wallet=%s worker=%s path=%s",
+                                peer,
+                                state.wallet,
+                                worker_name,
+                                submit_res.get("path"),
+                            )
                         else:
                             self.logger.warning(
-                                "invalid candidate: peer=%s wallet=%s worker=%s reason=%s",
+                                "candidate rejected: peer=%s wallet=%s worker=%s reason=%s path=%s submit_result=%s",
                                 peer,
                                 state.wallet,
                                 worker_name,
                                 submit_res.get("error"),
+                                submit_res.get("path"),
+                                submit_res.get("submit_result"),
                             )
                         resp = {"id": req_id, "result": ok, "error": None if ok else submit_res.get("error")}
                 else:
