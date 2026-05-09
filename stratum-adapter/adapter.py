@@ -4,11 +4,26 @@ import json
 import logging
 import os
 import secrets
+import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 import httpx
+
+from api_app import create_api_app
+from pool_db import PoolDatabase
+from pow import (
+    RandomXVerifier,
+    block_header_from_hex,
+    hash_meets_target_be,
+    hash_meets_target_le,
+    header_matches_job,
+    share_targets,
+    target_be_from_gbt_hex,
+    target_le_from_gbt_hex,
+)
 
 
 def env_str(name: str, default: str) -> str:
@@ -49,7 +64,7 @@ class ByzeStratumAdapter:
     final acceptance to the Byze signing sidecar.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, db: Optional[PoolDatabase] = None) -> None:
         logging.basicConfig(
             level=getattr(logging, env_str("STRATUM_LOG_LEVEL", "INFO").upper(), logging.INFO),
             format="%(asctime)s %(levelname)s [stratum] %(message)s",
@@ -82,6 +97,19 @@ class ByzeStratumAdapter:
         self.byze_rpc_user = env_str("BYZE_RPC_USER", "")
         self.byze_rpc_password = env_str("BYZE_RPC_PASSWORD", "")
         self.byze_rpc_timeout = env_float("BYZE_RPC_TIMEOUT_SECONDS", 10.0)
+
+        pool_fee = env_float("POOL_FEE_PERCENT", 0.0)
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        default_db = os.path.join(repo_root, "data", "pool.db")
+        db_path = env_str("POOL_SQLITE_PATH", default_db)
+        self.db = db if db is not None else PoolDatabase(db_path, pool_fee_percent=pool_fee)
+        self.rx = RandomXVerifier()
+        self.pool_fee_percent = pool_fee
+        self.coinbase_maturity = env_int("POOL_COINBASE_MATURITY", 100)
+        self.api_bind = env_str("POOL_API_BIND", "127.0.0.1")
+        self.api_port = env_int("POOL_API_PORT", 8086)
+        self.enable_pool_api = env_str("POOL_API_ENABLE", "1").strip() not in ("0", "false", "no")
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rx")
 
         self.clients: Dict[asyncio.StreamWriter, ClientState] = {}
         self.current_job: Dict[str, Any] = {}
@@ -220,7 +248,11 @@ class ByzeStratumAdapter:
                 self.logger.error("job refresh failed: %s", exc)
             await asyncio.sleep(self.job_refresh_seconds)
 
-    async def handle_submit(self, params: list[Any]) -> Dict[str, Any]:
+    async def _rx_hash_header(self, header80: bytes) -> bytes:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor, self.rx.hash_header80, header80)
+
+    async def handle_submit(self, params: list[Any], state: ClientState) -> Dict[str, Any]:
         # Custom lightweight submit schema:
         # [worker_name, full_block_hex]
         if len(params) < 2:
@@ -228,22 +260,177 @@ class ByzeStratumAdapter:
         block_hex = str(params[1])
         if len(block_hex) > self.max_submit_len:
             return {"ok": False, "error": "block_hex too large"}
+        try:
+            header = block_header_from_hex(block_hex)
+        except Exception as exc:
+            return {"ok": False, "error": f"invalid block hex: {exc}"}
+
+        job = self.current_job
+        if not job:
+            return {"ok": False, "error": "no active job"}
+
+        ok_hdr, hdr_reason = header_matches_job(header, job)
+        if not ok_hdr:
+            self.db.insert_share(
+                self.db.get_active_round_id(),
+                state.wallet,
+                state.worker,
+                str(job.get("job_id", "")),
+                int(job.get("height") or 0),
+                struct.unpack_from("<I", header, 76)[0],
+                "0" * 64,
+                self.fixed_share_difficulty,
+                False,
+                False,
+                f"stale_or_bad_header:{hdr_reason}",
+            )
+            return {"ok": False, "error": f"stale job: {hdr_reason}"}
+
+        target_hex = str(job.get("target") or "")
+        if not target_hex:
+            return {"ok": False, "error": "job missing target"}
+
+        try:
+            rxh = await self._rx_hash_header(header)
+        except Exception as exc:
+            self.logger.error("randomx hash failed: %s", exc)
+            return {"ok": False, "error": "randomx internal error"}
+
+        hhex = rxh.hex()
+        nonce = struct.unpack_from("<I", header, 76)[0]
+        net_le = target_le_from_gbt_hex(target_hex)
+        net_be = target_be_from_gbt_hex(target_hex)
+        share_le, share_be = share_targets(target_hex, float(self.fixed_share_difficulty))
+
+        hit_share = hash_meets_target_le(rxh, share_le) or hash_meets_target_be(rxh, share_be)
+        hit_block = hash_meets_target_le(rxh, net_le) or hash_meets_target_be(rxh, net_be)
+
+        round_id = self.db.get_active_round_id()
+        job_id = str(job.get("job_id", ""))
+        height = int(job.get("height") or 0)
+
+        if not hit_share:
+            self.db.insert_share(
+                round_id,
+                state.wallet,
+                state.worker,
+                job_id,
+                height,
+                nonce,
+                hhex,
+                float(self.fixed_share_difficulty),
+                False,
+                False,
+                "below_share_target",
+            )
+            return {"ok": False, "error": "low difficulty share"}
+
+        if not hit_block:
+            self.db.insert_share(
+                round_id,
+                state.wallet,
+                state.worker,
+                job_id,
+                height,
+                nonce,
+                hhex,
+                float(self.fixed_share_difficulty),
+                False,
+                True,
+                None,
+            )
+            return {
+                "ok": True,
+                "status": None,
+                "path": None,
+                "submit_result": None,
+                "error": None,
+                "share": True,
+            }
+
         res = await self.submit_candidate_to_sidecar(block_hex)
         if not res.get("ok"):
-            return res
+            self.db.insert_share(
+                round_id,
+                state.wallet,
+                state.worker,
+                job_id,
+                height,
+                nonce,
+                hhex,
+                float(self.fixed_share_difficulty),
+                True,
+                False,
+                res.get("error", "sidecar_error"),
+            )
+            return {**res, "ok": False}
 
-        # Sidecar payload shape:
-        # {"path":"signblock+submitblock|submitblocksigned","result":<submitblock_result>}
-        # submitblock_result is null/None on acceptance, otherwise reject reason string.
         payload = res.get("result", {})
         submit_result = payload.get("result")
         accepted = submit_result in (None, "")
+        if not accepted:
+            self.db.insert_share(
+                round_id,
+                state.wallet,
+                state.worker,
+                job_id,
+                height,
+                nonce,
+                hhex,
+                float(self.fixed_share_difficulty),
+                True,
+                False,
+                f"submitblock rejected: {submit_result}",
+            )
+            return {
+                "ok": False,
+                "status": res.get("status"),
+                "path": payload.get("path"),
+                "submit_result": submit_result,
+                "error": f"submitblock rejected: {submit_result}",
+            }
+
+        block_hash = ""
+        try:
+            tip = await self.call_byze_rpc("getbestblockhash", [])
+            block_hash = str(tip.get("result") or "")
+        except Exception as exc:
+            self.logger.warning("getbestblockhash failed after submit: %s", exc)
+
+        tpl = job.get("template") or {}
+        reward = int(tpl.get("coinbasevalue") or 0)
+
+        self.db.insert_share(
+            round_id,
+            state.wallet,
+            state.worker,
+            job_id,
+            height,
+            nonce,
+            hhex,
+            float(self.fixed_share_difficulty),
+            True,
+            True,
+            None,
+        )
+        try:
+            self.db.distribute_prop_round(
+                round_id,
+                reward,
+                height,
+                block_hash or "unknown",
+                state.wallet,
+            )
+        except Exception as exc:
+            self.logger.error("PROP distribution failed: %s", exc)
+
         return {
-            "ok": accepted,
+            "ok": True,
             "status": res.get("status"),
             "path": payload.get("path"),
             "submit_result": submit_result,
-            "error": None if accepted else f"submitblock rejected: {submit_result}",
+            "error": None,
+            "block_hash": block_hash,
         }
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -381,17 +568,26 @@ class ByzeStratumAdapter:
                     if not state.authorized:
                         resp = {"id": req_id, "result": False, "error": "authorize required"}
                     else:
-                        submit_res = await self.handle_submit(params)
+                        submit_res = await self.handle_submit(params, state)
                         ok = submit_res.get("ok", False)
                         worker_name = str(params[0]) if params else state.worker
                         if ok:
-                            self.logger.info(
-                                "candidate accepted: peer=%s wallet=%s worker=%s path=%s",
-                                peer,
-                                state.wallet,
-                                worker_name,
-                                submit_res.get("path"),
-                            )
+                            if submit_res.get("share"):
+                                self.logger.info(
+                                    "share accepted: peer=%s wallet=%s worker=%s",
+                                    peer,
+                                    state.wallet,
+                                    worker_name,
+                                )
+                            else:
+                                self.logger.info(
+                                    "block candidate accepted: peer=%s wallet=%s worker=%s path=%s hash=%s",
+                                    peer,
+                                    state.wallet,
+                                    worker_name,
+                                    submit_res.get("path"),
+                                    submit_res.get("block_hash") or "",
+                                )
                         else:
                             self.logger.warning(
                                 "candidate rejected: peer=%s wallet=%s worker=%s reason=%s path=%s submit_result=%s",
@@ -418,6 +614,45 @@ class ByzeStratumAdapter:
             await writer.wait_closed()
             self.logger.info("client disconnected: peer=%s active=%d", peer, len(self.clients))
 
+    async def maturity_loop(self) -> None:
+        poll = env_float("POOL_MATURITY_POLL_SECONDS", 60.0)
+        while True:
+            await asyncio.sleep(poll)
+            rows = self.db.list_immature_blocks()
+            for row in rows:
+                bh = str(row["block_hash"])
+                if bh in ("unknown", "", "0" * 64):
+                    continue
+                try:
+                    hdr = await self.call_byze_rpc("getblockheader", [bh])
+                except Exception as exc:
+                    self.logger.warning("maturity poll failed for %s: %s", bh, exc)
+                    self.db.update_block_confirmations(bh, 0, "orphan")
+                    continue
+                if hdr.get("error"):
+                    self.db.update_block_confirmations(bh, 0, "orphan")
+                    continue
+                res = hdr.get("result") or {}
+                if not res:
+                    self.db.update_block_confirmations(bh, 0, "orphan")
+                    continue
+                try:
+                    conf = int(res.get("confirmations", 0))
+                except (TypeError, ValueError):
+                    conf = 0
+                if conf < 0:
+                    self.db.update_block_confirmations(bh, conf, "orphan")
+                    continue
+                if conf >= self.coinbase_maturity:
+                    try:
+                        self.db.apply_maturity_credit(bh)
+                        self.db.update_block_confirmations(bh, conf, "confirmed")
+                        self.logger.info("block matured: %s conf=%s", bh, conf)
+                    except Exception as exc:
+                        self.logger.error("apply maturity failed %s: %s", bh, exc)
+                else:
+                    self.db.update_block_confirmations(bh, conf, "immature")
+
     async def run(self) -> None:
         try:
             await self.refresh_job()
@@ -426,20 +661,38 @@ class ByzeStratumAdapter:
             # temporarily unavailable during startup.
             self.logger.error("initial job refresh failed (continuing in retry mode): %s", exc)
         asyncio.create_task(self.job_loop())
-        server = await asyncio.start_server(
+        asyncio.create_task(self.maturity_loop())
+        stratum_server = await asyncio.start_server(
             self.handle_client, self.bind_host, self.bind_port, limit=self.socket_read_limit
         )
-        addrs = ", ".join(str(sock.getsockname()) for sock in (server.sockets or []))
+        addrs = ", ".join(str(sock.getsockname()) for sock in (stratum_server.sockets or []))
         self.logger.info(
-            "listening on %s max_clients=%d per_ip=%d per_wallet=%d fixed_diff=%.2f",
+            "stratum listening on %s max_clients=%d per_ip=%d per_wallet=%d fixed_diff=%.2f pool_fee=%.4f%% db=%s",
             addrs,
             self.max_clients,
             self.max_connections_per_ip,
             self.max_workers_per_wallet,
             self.fixed_share_difficulty,
+            self.pool_fee_percent,
+            getattr(self.db, "path", ""),
         )
-        async with server:
-            await server.serve_forever()
+        async with stratum_server:
+            tasks: list[asyncio.Task[Any]] = [asyncio.create_task(stratum_server.serve_forever())]
+            if self.enable_pool_api:
+                import uvicorn
+
+                app = create_api_app(self.db, self)
+                cfg = uvicorn.Config(
+                    app,
+                    host=self.api_bind,
+                    port=self.api_port,
+                    loop="asyncio",
+                    lifespan="off",
+                )
+                uv_server = uvicorn.Server(cfg)
+                self.logger.info("pool API listening on http://%s:%s", self.api_bind, self.api_port)
+                tasks.append(asyncio.create_task(uv_server.serve()))
+            await asyncio.gather(*tasks)
 
 
 if __name__ == "__main__":

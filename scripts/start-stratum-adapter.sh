@@ -23,7 +23,13 @@ source ".env"
 
 mkdir -p "${LOG_DIR}"
 
-nohup python3 "${ROOT_DIR}/stratum-adapter/adapter.py" \
+PY="${ROOT_DIR}/.venv/bin/python3"
+if [[ ! -x "${PY}" ]]; then
+  echo "Missing venv python at ${PY}. Run ./scripts/setup-venv.sh" >&2
+  exit 1
+fi
+
+nohup "${PY}" "${ROOT_DIR}/stratum-adapter/adapter.py" \
   > "${LOG_DIR}/stratum-adapter.log" 2>&1 &
 
 echo $! > "${PID_FILE}"

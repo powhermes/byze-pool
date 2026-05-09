@@ -11,5 +11,6 @@ python3 -m venv "${VENV_DIR}"
 source "${VENV_DIR}/bin/activate"
 pip install --upgrade pip
 pip install -r "${SIDECAR_DIR}/requirements.txt"
+pip install -r "${ROOT_DIR}/stratum-adapter/requirements.txt"
 
 echo "Python venv ready at ${VENV_DIR}"

@@ -35,3 +35,12 @@ except Exception as e:
 finally:
     s.close()
 PY
+
+echo
+echo "== pool API (if enabled) =="
+API_PORT="${POOL_API_PORT:-8086}"
+if command -v curl >/dev/null 2>&1; then
+  curl -fsS "http://127.0.0.1:${API_PORT}/healthz" && echo " ok /healthz" || echo " skip or fail /healthz"
+else
+  echo "curl not installed; skip"
+fi

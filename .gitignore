@@ -2,6 +2,6 @@
 data/
 __pycache__/
 *.pyc
-*.sqlite
 *.db
+*.sqlite
 *.log
