@@ -81,6 +81,7 @@ class ByzeStratumAdapter:
         self.max_workers_per_wallet = env_int("STRATUM_MAX_WORKERS_PER_WALLET", 5)
         self.max_submit_len = env_int("STRATUM_MAX_SUBMIT_LEN", 4_000_000)
         self.job_refresh_seconds = env_float("STRATUM_JOB_REFRESH_SECONDS", 15.0)
+        self.job_grace_seconds = env_float("STRATUM_JOB_GRACE_SECONDS", max(30.0, self.job_refresh_seconds * 2))
         self.read_timeout_seconds = env_float("STRATUM_READ_TIMEOUT_SECONDS", 30.0)
         # After mining.authorize, native miners may stay silent for a long time while
         # hashing; the subscribe/handshake timeout must not apply to that idle period.
@@ -99,6 +100,18 @@ class ByzeStratumAdapter:
         self.vardiff_max = max(self.vardiff_min, env_float("STRATUM_VARDIFF_MAX", 524288.0))
         self.vardiff_up_factor = env_float("STRATUM_VARDIFF_UP_FACTOR", 1.5)
         self.vardiff_down_factor = env_float("STRATUM_VARDIFF_DOWN_FACTOR", 1.0 / 1.5)
+        self.debug_share_validation = env_str("STRATUM_DEBUG_SHARE_VALIDATION", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self.log_submit_block_hex = env_str("STRATUM_LOG_SUBMIT_BLOCK_HEX", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
 
         self.sidecar_url = env_str("SIDEcar_URL", "").strip() or env_str(
             "SIDECAR_URL", f"http://127.0.0.1:{env_int('SIDECAR_PORT', 8085)}"
@@ -124,6 +137,7 @@ class ByzeStratumAdapter:
 
         self.clients: Dict[asyncio.StreamWriter, ClientState] = {}
         self.current_job: Dict[str, Any] = {}
+        self.jobs_by_id: Dict[str, Dict[str, Any]] = {}
         self.job_counter = 0
         self.ip_connections: Dict[str, int] = {}
         self.wallet_workers: Dict[str, int] = {}
@@ -240,6 +254,25 @@ class ByzeStratumAdapter:
             "template": result,
             "created_at": int(time.time()),
         }
+        # Cache jobs by id for a short grace window so late submits can still validate.
+        jid = str(self.current_job.get("job_id") or "")
+        if jid:
+            self.jobs_by_id[jid] = dict(self.current_job)
+        # Prune expired jobs.
+        try:
+            now = int(time.time())
+            keep_after = now - int(max(1.0, self.job_grace_seconds))
+            drop: list[str] = []
+            for k, j in self.jobs_by_id.items():
+                try:
+                    if int(j.get("created_at") or 0) < keep_after:
+                        drop.append(k)
+                except Exception:
+                    drop.append(k)
+            for k in drop:
+                self.jobs_by_id.pop(k, None)
+        except Exception:
+            pass
 
     async def submit_candidate_to_sidecar(self, block_hex: str) -> Dict[str, Any]:
         headers = {"Content-Type": "application/json"}
@@ -305,7 +338,7 @@ class ByzeStratumAdapter:
 
     async def handle_submit(self, params: list[Any], state: ClientState) -> Dict[str, Any]:
         # Custom lightweight submit schema:
-        # [worker_name, full_block_hex]
+        # [worker_name, full_block_hex, job_id?]
         if len(params) < 2:
             return {"ok": False, "error": "invalid submit params, expected [worker_name, full_block_hex]"}
         block_hex = str(params[1])
@@ -316,7 +349,27 @@ class ByzeStratumAdapter:
         except Exception as exc:
             return {"ok": False, "error": f"invalid block hex: {exc}"}
 
+        submit_job_id = ""
+        if len(params) >= 3:
+            submit_job_id = str(params[2] or "").strip()
+
+        nonce = int(struct.unpack_from("<I", header, 76)[0])
+        self.logger.info(
+            "mining.submit header80=%s submit_job_id=%s nonce=%s block_hex_len=%s peer=%s worker=%s wallet=%s",
+            header.hex(),
+            submit_job_id or "-",
+            nonce,
+            len(block_hex),
+            state.ip,
+            state.worker,
+            state.wallet,
+        )
+        if self.log_submit_block_hex:
+            self.logger.info("mining.submit block_hex=%s", block_hex)
+
         job = self.current_job
+        if submit_job_id:
+            job = self.jobs_by_id.get(submit_job_id) or job
         if not job:
             return {"ok": False, "error": "no active job"}
 
@@ -349,7 +402,6 @@ class ByzeStratumAdapter:
             return {"ok": False, "error": "randomx internal error"}
 
         hhex = rxh.hex()
-        nonce = struct.unpack_from("<I", header, 76)[0]
         net_le = target_le_from_gbt_hex(target_hex)
         net_be = target_be_from_gbt_hex(target_hex)
         share_le, share_be = share_targets(target_hex, sd)
@@ -362,6 +414,47 @@ class ByzeStratumAdapter:
         height = int(job.get("height") or 0)
 
         if not hit_share:
+            if self.debug_share_validation:
+                try:
+                    h_le = int.from_bytes(rxh, "little", signed=False)
+                    h_be = int.from_bytes(rxh, "big", signed=False)
+                    share_le_i = int.from_bytes(share_le, "little", signed=False)
+                    share_be_i = int.from_bytes(share_be, "big", signed=False)
+                    net_le_i = int.from_bytes(net_le, "little", signed=False)
+                    net_be_i = int.from_bytes(net_be, "big", signed=False)
+                    self.logger.warning(
+                        "lowdiff debug peer=%s wallet=%s worker=%s job_id=%s height=%s nonce=%s "
+                        "sd=%s "
+                        "hash=%s hash_rev=%s "
+                        "share_le=%s share_be=%s net_target=%s "
+                        "cmp_le(h<=share_le)=%s cmp_be(h<=share_be)=%s "
+                        "cmp_le(h<=net_le)=%s cmp_be(h<=net_be)=%s "
+                        "ints h_le=%s share_le=%s net_le=%s h_be=%s share_be=%s net_be=%s",
+                        state.ip,
+                        state.wallet,
+                        state.worker,
+                        job_id,
+                        height,
+                        nonce,
+                        sd,
+                        hhex,
+                        bytes(reversed(rxh)).hex(),
+                        share_le.hex(),
+                        share_be.hex(),
+                        target_hex,
+                        h_le <= share_le_i,
+                        h_be <= share_be_i,
+                        h_le <= net_le_i,
+                        h_be <= net_be_i,
+                        h_le,
+                        share_le_i,
+                        net_le_i,
+                        h_be,
+                        share_be_i,
+                        net_be_i,
+                    )
+                except Exception as exc:
+                    self.logger.warning("lowdiff debug failed: %s", exc)
             self.db.insert_share(
                 round_id,
                 state.wallet,
