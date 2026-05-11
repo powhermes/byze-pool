@@ -793,21 +793,35 @@ class ByzeStratumAdapter:
                     hdr = await self.call_byze_rpc("getblockheader", [bh])
                 except Exception as exc:
                     self.logger.warning("maturity poll failed for %s: %s", bh, exc)
-                    self.db.update_block_confirmations(bh, 0, "orphan")
+                    # network/RPC failure is not proof of orphan; keep as immature.
                     continue
                 if hdr.get("error"):
+                    # If daemon no longer knows this block, treat as orphan and reverse credits.
                     self.db.update_block_confirmations(bh, 0, "orphan")
+                    try:
+                        self.db.reverse_block_credits(bh)
+                    except Exception as exc:
+                        self.logger.error("reverse credits failed for orphan %s: %s", bh, exc)
                     continue
                 res = hdr.get("result") or {}
                 if not res:
                     self.db.update_block_confirmations(bh, 0, "orphan")
+                    try:
+                        self.db.reverse_block_credits(bh)
+                    except Exception as exc:
+                        self.logger.error("reverse credits failed for orphan %s: %s", bh, exc)
                     continue
                 try:
                     conf = int(res.get("confirmations", 0))
                 except (TypeError, ValueError):
                     conf = 0
                 if conf < 0:
+                    # Negative confirmations indicates an orphaned block in bitcoind-style RPC.
                     self.db.update_block_confirmations(bh, conf, "orphan")
+                    try:
+                        self.db.reverse_block_credits(bh)
+                    except Exception as exc:
+                        self.logger.error("reverse credits failed for orphan %s: %s", bh, exc)
                     continue
                 if conf >= self.coinbase_maturity:
                     try:

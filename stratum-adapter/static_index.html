@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Byze Pool</title>
+    <style>
+      :root { color-scheme: dark; }
+      body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Arial; background:#0b1020; color:#e8ecff; }
+      a { color:#9fd3ff; }
+      .wrap { max-width: 980px; margin: 0 auto; padding: 32px 20px; }
+      .card { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.10); border-radius: 14px; padding: 16px; margin: 14px 0; }
+      .row { display:flex; flex-wrap:wrap; gap: 10px; }
+      .stat { flex: 1 1 200px; padding: 12px; border-radius: 12px; background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.08); }
+      .k { opacity: 0.7; font-size: 12px; }
+      .v { font-size: 18px; font-weight: 650; margin-top: 4px; }
+      pre { overflow:auto; padding: 12px; background: rgba(0,0,0,0.35); border-radius: 12px; border: 1px solid rgba(255,255,255,0.08); }
+      code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+      .muted { opacity: 0.75; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h2>Byze Pool</h2>
+      <div class="card">
+        <div class="muted">Live pool snapshot</div>
+        <div class="row" id="stats"></div>
+      </div>
+
+      <div class="card">
+        <h3>How to mine (Linux)</h3>
+        <div class="muted">Miner: <a href="https://github.com/powhermes/byze-miner">github.com/powhermes/byze-miner</a></div>
+        <pre><code>git clone https://github.com/powhermes/byze-miner.git
+cd byze-miner
+bash scripts/bootstrap-debian.sh
+./build/byze-miner --pool pool.byze.org:3333 --wallet YOUR_BYZE_ADDRESS --worker rig01 --threads 4</code></pre>
+      </div>
+
+      <div class="card">
+        <h3>API</h3>
+        <div class="muted">Basic endpoints</div>
+        <pre><code>/api/pool/stats
+/api/pool/miner/&lt;wallet&gt;
+/api/pool/blocks?limit=50&amp;offset=0
+/api/pool/payouts?limit=50&amp;offset=0</code></pre>
+      </div>
+    </div>
+
+    <script>
+      const statsEl = document.getElementById('stats');
+      function stat(k, v) {
+        const d = document.createElement('div');
+        d.className = 'stat';
+        d.innerHTML = `<div class="k">${k}</div><div class="v">${v}</div>`;
+        return d;
+      }
+      async function refresh() {
+        try {
+          const r = await fetch('/api/pool/stats');
+          const j = await r.json();
+          statsEl.innerHTML = '';
+          statsEl.appendChild(stat('Connected miners', j.connected_miners));
+          statsEl.appendChild(stat('Accepted shares', j.total_accepted_shares));
+          statsEl.appendChild(stat('Shares recorded', j.total_shares_recorded));
+          statsEl.appendChild(stat('Blocks found', j.blocks_found));
+          statsEl.appendChild(stat('Active round', j.active_round_id));
+          statsEl.appendChild(stat('Pool fee %', j.pool_fee_percent));
+        } catch (e) {
+          statsEl.innerHTML = '';
+          statsEl.appendChild(stat('Status', 'API unavailable'));
+        }
+      }
+      refresh();
+      setInterval(refresh, 5000);
+    </script>
+  </body>
+</html>
+

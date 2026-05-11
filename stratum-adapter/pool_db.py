@@ -112,6 +112,8 @@ class PoolDatabase:
               status TEXT NOT NULL,
               notes TEXT
             );
+            CREATE INDEX IF NOT EXISTS idx_payouts_wallet ON payouts(wallet);
+            CREATE INDEX IF NOT EXISTS idx_payouts_status ON payouts(status);
             CREATE TABLE IF NOT EXISTS immature_credits (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               block_hash TEXT NOT NULL,
@@ -120,6 +122,14 @@ class PoolDatabase:
               cleared INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_immature_block ON immature_credits(block_hash);
+            CREATE TABLE IF NOT EXISTS fee_credits (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              ts INTEGER NOT NULL,
+              round_id INTEGER NOT NULL,
+              block_hash TEXT NOT NULL,
+              amount_satoshi INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_fee_block ON fee_credits(block_hash);
             """
         )
         self._conn.commit()
@@ -238,6 +248,11 @@ class PoolDatabase:
                 """,
                 (round_id, block_height, block_hash, reward_satoshi, finder_wallet, now, "immature"),
             )
+            if pool_cut > 0:
+                w.execute(
+                    "INSERT INTO fee_credits (ts, round_id, block_hash, amount_satoshi) VALUES (?, ?, ?, ?)",
+                    (now, round_id, block_hash, pool_cut),
+                )
             rows = self.wallet_round_shares(round_id)
             for wallet, units in rows:
                 amt = int(Decimal(distributable) * Decimal(str(units)) / total_units)
@@ -287,6 +302,96 @@ class PoolDatabase:
                     (amt, amt, wallet),
                 )
                 w.execute("UPDATE immature_credits SET cleared = 1 WHERE id = ?", (cid,))
+
+    def reverse_block_credits(self, block_hash: str) -> None:
+        """
+        Reorg/orphan safety: reverse any credits associated with this block_hash.
+
+        - If an immature credit is not cleared yet: subtract from immature_satoshi.
+        - If it was cleared (already matured): subtract from confirmed_satoshi.
+        - Marks the credit rows as cleared=1 to make the reversal idempotent.
+        """
+        cur = self._conn.cursor()
+        cur.execute(
+            "SELECT id, wallet, amount_satoshi, cleared FROM immature_credits WHERE block_hash = ?",
+            (block_hash,),
+        )
+        rows = cur.fetchall()
+        if not rows:
+            return
+        with self._write() as w:
+            for cid, wallet, amt, cleared in rows:
+                if int(cleared) == 0:
+                    w.execute(
+                        "UPDATE miner_rewards SET immature_satoshi = immature_satoshi - ? WHERE wallet = ?",
+                        (amt, wallet),
+                    )
+                else:
+                    w.execute(
+                        "UPDATE miner_rewards SET confirmed_satoshi = confirmed_satoshi - ? WHERE wallet = ?",
+                        (amt, wallet),
+                    )
+                w.execute("UPDATE immature_credits SET cleared = 1 WHERE id = ?", (cid,))
+
+    def reserve_payout(self, wallet: str, amount_satoshi: int, notes: str = "") -> int:
+        """
+        Atomically reserve funds for payout by decreasing confirmed balance and
+        creating a payouts row with status 'requested'.
+        """
+        if amount_satoshi <= 0:
+            raise ValueError("amount_satoshi must be > 0")
+        now = int(time.time())
+        with self._write() as w:
+            row = w.execute(
+                "SELECT confirmed_satoshi FROM miner_rewards WHERE wallet = ?",
+                (wallet,),
+            ).fetchone()
+            have = int(row[0]) if row else 0
+            if have < amount_satoshi:
+                raise ValueError("insufficient confirmed balance")
+            w.execute(
+                "UPDATE miner_rewards SET confirmed_satoshi = confirmed_satoshi - ? WHERE wallet = ?",
+                (amount_satoshi, wallet),
+            )
+            w.execute(
+                """
+                INSERT INTO payouts (created_at, wallet, amount_satoshi, txid, status, notes)
+                VALUES (?, ?, ?, NULL, 'requested', ?)
+                """,
+                (now, wallet, amount_satoshi, notes),
+            )
+            return int(w.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    def mark_payout_sent(self, payout_id: int, txid: str) -> None:
+        with self._write() as w:
+            w.execute(
+                "UPDATE payouts SET txid = ?, status = 'sent' WHERE id = ?",
+                (txid, payout_id),
+            )
+
+    def mark_payout_failed(self, payout_id: int, reason: str = "") -> None:
+        """
+        Mark a payout as failed and restore reserved funds to confirmed balance.
+        Idempotent: only restores if status was 'requested'.
+        """
+        cur = self._conn.cursor()
+        cur.execute("SELECT wallet, amount_satoshi, status FROM payouts WHERE id = ?", (payout_id,))
+        row = cur.fetchone()
+        if not row:
+            return
+        wallet = str(row[0])
+        amt = int(row[1])
+        status = str(row[2])
+        if status != "requested":
+            with self._write() as w:
+                w.execute("UPDATE payouts SET status = 'failed', notes = ? WHERE id = ?", (reason, payout_id))
+            return
+        with self._write() as w:
+            w.execute(
+                "UPDATE miner_rewards SET confirmed_satoshi = confirmed_satoshi + ? WHERE wallet = ?",
+                (amt, wallet),
+            )
+            w.execute("UPDATE payouts SET status = 'failed', notes = ? WHERE id = ?", (reason, payout_id))
 
     def list_immature_blocks(self) -> List[sqlite3.Row]:
         cur = self._conn.cursor()
@@ -338,34 +443,22 @@ class PoolDatabase:
             "confirmed_satoshi": conf,
         }
 
-    def list_blocks(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def list_blocks(self, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
         cur = self._conn.cursor()
         cur.execute(
-            "SELECT * FROM found_blocks ORDER BY height DESC LIMIT ?",
-            (limit,),
+            "SELECT * FROM found_blocks ORDER BY height DESC LIMIT ? OFFSET ?",
+            (limit, offset),
         )
         return [dict(r) for r in cur.fetchall()]
 
-    def list_payouts(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def list_payouts(self, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
         cur = self._conn.cursor()
-        cur.execute("SELECT * FROM payouts ORDER BY id DESC LIMIT ?", (limit,))
+        cur.execute("SELECT * FROM payouts ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset))
         return [dict(r) for r in cur.fetchall()]
 
     def record_payout_request(self, wallet: str, amount_satoshi: int, notes: str = "") -> int:
-        now = int(time.time())
-        with self._write() as w:
-            w.execute(
-                """
-                INSERT INTO payouts (created_at, wallet, amount_satoshi, txid, status, notes)
-                VALUES (?, ?, ?, NULL, 'requested', ?)
-                """,
-                (now, wallet, amount_satoshi, notes),
-            )
-            return int(w.execute("SELECT last_insert_rowid()").fetchone()[0])
+        # Backwards-compatible alias. Prefer reserve_payout which also debits confirmed balance.
+        return self.reserve_payout(wallet, amount_satoshi, notes=notes)
 
     def confirm_payout(self, payout_id: int, txid: str) -> None:
-        with self._write() as w:
-            w.execute(
-                "UPDATE payouts SET txid = ?, status = 'sent' WHERE id = ?",
-                (txid, payout_id),
-            )
+        self.mark_payout_sent(payout_id, txid)
