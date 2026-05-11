@@ -15,8 +15,8 @@ import httpx
 from api_app import create_api_app
 from pool_db import PoolDatabase
 from pow import (
-    RandomXVerifier,
     block_header_from_hex,
+    create_randomx_verifier,
     hash_meets_target_be,
     hash_meets_target_le,
     header_matches_job,
@@ -127,7 +127,9 @@ class ByzeStratumAdapter:
         default_db = os.path.join(repo_root, "data", "pool.db")
         db_path = env_str("POOL_SQLITE_PATH", default_db)
         self.db = db if db is not None else PoolDatabase(db_path, pool_fee_percent=pool_fee)
-        self.rx = RandomXVerifier()
+        self.repo_root = repo_root
+        rx_timeout = env_float("STRATUM_RXHASH_STARTUP_TIMEOUT", 600.0)
+        self.rx, self.rx_backend = create_randomx_verifier(self.logger, repo_root, startup_timeout_s=rx_timeout)
         self.pool_fee_percent = pool_fee
         self.coinbase_maturity = env_int("POOL_COINBASE_MATURITY", 100)
         self.api_bind = env_str("POOL_API_BIND", "127.0.0.1")
@@ -354,12 +356,14 @@ class ByzeStratumAdapter:
             submit_job_id = str(params[2] or "").strip()
 
         nonce = int(struct.unpack_from("<I", header, 76)[0])
-        self.logger.info(
-            "mining.submit header80=%s submit_job_id=%s nonce=%s block_hex_len=%s peer=%s worker=%s wallet=%s",
+        self.logger.warning(
+            "mining.submit header80=%s submit_job_id=%s nonce=%s block_hex_len=%s "
+            "backend=%s peer=%s worker=%s wallet=%s",
             header.hex(),
             submit_job_id or "-",
             nonce,
             len(block_hex),
+            self.rx_backend,
             state.ip,
             state.worker,
             state.wallet,
@@ -376,6 +380,14 @@ class ByzeStratumAdapter:
         sd = float(state.stratum_difficulty)
         ok_hdr, hdr_reason = header_matches_job(header, job)
         if not ok_hdr:
+            self.logger.warning(
+                "mining.submit stale_or_bad_header header80=%s reason=%s job_id=%s submit_job_id=%s peer=%s",
+                header.hex(),
+                hdr_reason,
+                str(job.get("job_id", "")),
+                submit_job_id or "-",
+                state.ip,
+            )
             self.db.insert_share(
                 self.db.get_active_round_id(),
                 state.wallet,
@@ -423,8 +435,8 @@ class ByzeStratumAdapter:
                     net_le_i = int.from_bytes(net_le, "little", signed=False)
                     net_be_i = int.from_bytes(net_be, "big", signed=False)
                     self.logger.warning(
-                        "lowdiff debug peer=%s wallet=%s worker=%s job_id=%s height=%s nonce=%s "
-                        "sd=%s "
+                        "lowdiff debug peer=%s wallet=%s worker=%s job_id=%s height=%s nonce=%s backend=%s "
+                        "sd=%s header80=%s "
                         "hash=%s hash_rev=%s "
                         "share_le=%s share_be=%s net_target=%s "
                         "cmp_le(h<=share_le)=%s cmp_be(h<=share_be)=%s "
@@ -436,7 +448,9 @@ class ByzeStratumAdapter:
                         job_id,
                         height,
                         nonce,
+                        self.rx_backend,
                         sd,
+                        header.hex(),
                         hhex,
                         bytes(reversed(rxh)).hex(),
                         share_le.hex(),
@@ -819,7 +833,8 @@ class ByzeStratumAdapter:
         )
         addrs = ", ".join(str(sock.getsockname()) for sock in (stratum_server.sockets or []))
         self.logger.info(
-            "stratum listening on %s max_clients=%d per_ip=%d per_wallet=%d initial_diff=%.2f vardiff=%s pool_fee=%.4f%% db=%s",
+            "stratum listening on %s max_clients=%d per_ip=%d per_wallet=%d initial_diff=%.2f vardiff=%s "
+            "pool_fee=%.4f%% rx_backend=%s db=%s",
             addrs,
             self.max_clients,
             self.max_connections_per_ip,
@@ -827,6 +842,7 @@ class ByzeStratumAdapter:
             self.initial_share_difficulty,
             "on" if self.vardiff_enabled else "off",
             self.pool_fee_percent,
+            self.rx_backend,
             getattr(self.db, "path", ""),
         )
         async with stratum_server:
