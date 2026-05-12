@@ -1,3 +1,4 @@
+import json
 import os
 from typing import Any, Dict, Optional
 
@@ -25,15 +26,75 @@ def rpc_timeout() -> float:
 
 
 async def call_rpc(method: str, params: Optional[list[Any]] = None) -> Dict[str, Any]:
+    """JSON-RPC 1.0 over HTTP: failures often use HTTP 500 with a JSON body (error object), not HTTP 200."""
     payload = {"jsonrpc": "1.0", "id": "byze-pool-sidecar", "method": method, "params": params or []}
     user, password = rpc_auth()
     async with httpx.AsyncClient(timeout=rpc_timeout()) as client:
         response = await client.post(rpc_url(), auth=(user, password), json=payload)
-    response.raise_for_status()
-    data = response.json()
-    if data.get("error"):
-        raise HTTPException(status_code=502, detail={"rpc_error": data["error"], "rpc_method": method})
+    body_text = response.text
+    print("RPC_RESPONSE", method, response.status_code, body_text, flush=True)
+    try:
+        data = response.json()
+    except json.JSONDecodeError:
+        print("RPC_ERROR_NON_JSON", method, response.status_code, body_text[:4000], flush=True)
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "rpc_method": method,
+                "http_status": response.status_code,
+                "parse_error": "response was not JSON",
+                "body_preview": body_text[:8000],
+            },
+        ) from None
+
+    err = data.get("error")
+    if err is not None:
+        # Always log structured daemon rejection (full object; message holds consensus reason).
+        print(
+            "RPC_JSONRPC_ERROR",
+            method,
+            response.status_code,
+            json.dumps(err, default=str),
+            flush=True,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "rpc_error": err,
+                "rpc_method": method,
+                "http_status": response.status_code,
+            },
+        )
+
+    if not response.is_success:
+        print("RPC_HTTP_ERROR", method, response.status_code, body_text[:4000], flush=True)
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "rpc_method": method,
+                "http_status": response.status_code,
+                "body_preview": body_text[:8000],
+            },
+        )
+
     return data
+
+
+def _rpc_error_code_from_http_exc_detail(detail: Any) -> Optional[int]:
+    if not isinstance(detail, dict):
+        return None
+    err = detail.get("rpc_error")
+    if not isinstance(err, dict):
+        return None
+    code = err.get("code")
+    if isinstance(code, int):
+        return code
+    if isinstance(code, str) and (code.startswith("-") and code[1:].isdigit() or code.isdigit()):
+        try:
+            return int(code)
+        except ValueError:
+            return None
+    return None
 
 
 async def rpc_method_exists(method: str) -> bool:
@@ -56,6 +117,7 @@ async def healthz() -> Dict[str, Any]:
 
     has_submitblocksigned = await rpc_method_exists("submitblocksigned")
     has_signblock = await rpc_method_exists("signblock")
+    has_signpoolblock = await rpc_method_exists("signpoolblock")
     return {
         "ok": True,
         "chain": chain.get("result", {}).get("chain"),
@@ -63,6 +125,7 @@ async def healthz() -> Dict[str, Any]:
         "rpc_methods": {
             "submitblocksigned": has_submitblocksigned,
             "signblock": has_signblock,
+            "signpoolblock": has_signpoolblock,
             "submitblock": True,
         },
     }
@@ -76,22 +139,24 @@ async def submit_candidate(
     if required_key and x_pool_api_key != required_key:
         raise HTTPException(status_code=401, detail="Invalid pool API key")
 
-    # Preferred path: daemon atomically signs + submits.
-    if await rpc_method_exists("submitblocksigned"):
-        res = await call_rpc("submitblocksigned", [req.block_hex])
-        return {"path": "submitblocksigned", "result": res.get("result")}
+    block_hex = req.block_hex.strip()
+    submit_hex = block_hex
+    submit_path = "submitblock"
 
-    # Fallback path: sign first, then submit.
-    if await rpc_method_exists("signblock"):
-        signed = await call_rpc("signblock", [req.block_hex, True])
-        signed_hex = signed.get("result", {}).get("hex")
-        if not signed_hex:
-            raise HTTPException(status_code=502, detail="signblock did not return signed hex")
-        res = await call_rpc("submitblock", [signed_hex])
-        return {"path": "signblock+submitblock", "result": res.get("result")}
+    try:
+        signed = await call_rpc("signpoolblock", [block_hex])
+        sig_result = signed.get("result") or {}
+        signed_hex = sig_result.get("hex")
+        if isinstance(signed_hex, str) and signed_hex:
+            submit_hex = signed_hex
+            submit_path = "signpoolblock+submitblock"
+    except HTTPException as exc:
+        # Older daemons: method missing. Mainnet will reject unsigned blocks at consensus.
+        if _rpc_error_code_from_http_exc_detail(exc.detail) == -32601:
+            submit_hex = block_hex
+            submit_path = "submitblock"
+        else:
+            raise
 
-    # Safe failure mode: do not send unsigned blocks.
-    raise HTTPException(
-        status_code=501,
-        detail="No quantum-safe submission RPC available on daemon (need submitblocksigned or signblock).",
-    )
+    res = await call_rpc("submitblock", [submit_hex])
+    return {"path": submit_path, "result": res.get("result")}

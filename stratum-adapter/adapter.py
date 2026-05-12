@@ -287,7 +287,29 @@ class ByzeStratumAdapter:
                 json={"block_hex": block_hex},
             )
         if resp.status_code >= 400:
-            return {"ok": False, "status": resp.status_code, "error": resp.text}
+            err_summary = resp.text
+            try:
+                body = resp.json()
+                detail = body.get("detail")
+                if isinstance(detail, dict):
+                    rpc_err = detail.get("rpc_error")
+                    if isinstance(rpc_err, dict):
+                        err_summary = json.dumps(
+                            {"http_status": resp.status_code, "rpc_error": rpc_err},
+                            default=str,
+                        )
+                    else:
+                        err_summary = json.dumps(detail, default=str)
+                elif isinstance(detail, str):
+                    err_summary = detail
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+            self.logger.warning(
+                "sidecar-submit-http-error http_status=%s detail=%s",
+                resp.status_code,
+                err_summary[:4000],
+            )
+            return {"ok": False, "status": resp.status_code, "error": err_summary}
         return {"ok": True, "status": resp.status_code, "result": resp.json()}
 
     async def send_json(self, writer: asyncio.StreamWriter, payload: Dict[str, Any]) -> None:
