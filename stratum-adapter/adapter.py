@@ -418,6 +418,9 @@ class ByzeStratumAdapter:
         net_be = target_be_from_gbt_hex(target_hex)
         share_le, share_be = share_targets(target_hex, sd)
 
+        # Two-tier checks (must match byze-miner):
+        # 1) RandomX hash <= share_target  -> accepted pool share
+        # 2) RandomX hash <= network_target -> full block candidate (forward to sidecar)
         hit_share = hash_meets_target_le(rxh, share_le) or hash_meets_target_be(rxh, share_be)
         hit_block = hash_meets_target_le(rxh, net_le) or hash_meets_target_be(rxh, net_be)
 
@@ -485,6 +488,16 @@ class ByzeStratumAdapter:
             return {"ok": False, "error": "low difficulty share"}
 
         if not hit_block:
+            self.logger.info(
+                "share-target-hit peer=%s wallet=%s worker=%s job_id=%s height=%s nonce=%s hash=%s",
+                state.ip,
+                state.wallet,
+                state.worker,
+                job_id,
+                height,
+                nonce,
+                hhex,
+            )
             self.db.insert_share(
                 round_id,
                 state.wallet,
@@ -507,20 +520,55 @@ class ByzeStratumAdapter:
                 "share": True,
             }
 
+        self.logger.warning(
+            "network-target-hit peer=%s wallet=%s worker=%s job_id=%s height=%s nonce=%s hash=%s",
+            state.ip,
+            state.wallet,
+            state.worker,
+            job_id,
+            height,
+            nonce,
+            hhex,
+        )
+        block_share_id = self.db.insert_share(
+            round_id,
+            state.wallet,
+            state.worker,
+            job_id,
+            height,
+            nonce,
+            hhex,
+            sd,
+            True,
+            False,
+            "awaiting_sidecar",
+        )
+        self.logger.warning(
+            "forwarding-to-sidecar share_id=%s peer=%s wallet=%s worker=%s job_id=%s height=%s block_hex_len=%s",
+            block_share_id,
+            state.ip,
+            state.wallet,
+            state.worker,
+            job_id,
+            height,
+            len(block_hex),
+        )
+
         res = await self.submit_candidate_to_sidecar(block_hex)
+        self.logger.warning(
+            "sidecar-submit-result share_id=%s ok=%s http_status=%s path=%s submit_result=%s err=%s",
+            block_share_id,
+            bool(res.get("ok")),
+            res.get("status"),
+            (res.get("result") or {}).get("path") if isinstance(res.get("result"), dict) else None,
+            (res.get("result") or {}).get("result") if isinstance(res.get("result"), dict) else None,
+            res.get("error"),
+        )
         if not res.get("ok"):
-            self.db.insert_share(
-                round_id,
-                state.wallet,
-                state.worker,
-                job_id,
-                height,
-                nonce,
-                hhex,
-                sd,
-                True,
-                False,
-                res.get("error", "sidecar_error"),
+            self.db.update_share_outcome(
+                block_share_id,
+                accepted=False,
+                reject_reason=str(res.get("error", "sidecar_error")),
             )
             return {**res, "ok": False}
 
@@ -528,18 +576,10 @@ class ByzeStratumAdapter:
         submit_result = payload.get("result")
         accepted = submit_result in (None, "")
         if not accepted:
-            self.db.insert_share(
-                round_id,
-                state.wallet,
-                state.worker,
-                job_id,
-                height,
-                nonce,
-                hhex,
-                sd,
-                True,
-                False,
-                f"submitblock rejected: {submit_result}",
+            self.db.update_share_outcome(
+                block_share_id,
+                accepted=False,
+                reject_reason=f"submitblock rejected: {submit_result}",
             )
             return {
                 "ok": False,
@@ -559,19 +599,7 @@ class ByzeStratumAdapter:
         tpl = job.get("template") or {}
         reward = int(tpl.get("coinbasevalue") or 0)
 
-        self.db.insert_share(
-            round_id,
-            state.wallet,
-            state.worker,
-            job_id,
-            height,
-            nonce,
-            hhex,
-            sd,
-            True,
-            True,
-            None,
-        )
+        self.db.update_share_outcome(block_share_id, accepted=True, reject_reason=None)
         try:
             self.db.distribute_prop_round(
                 round_id,
@@ -583,6 +611,16 @@ class ByzeStratumAdapter:
         except Exception as exc:
             self.logger.error("PROP distribution failed: %s", exc)
 
+        self.logger.warning(
+            "found-block-recorded round_id=%s height=%s block_hash=%s reward_satoshi=%s finder_wallet=%s share_id=%s",
+            round_id,
+            height,
+            block_hash or "unknown",
+            reward,
+            state.wallet,
+            block_share_id,
+        )
+
         return {
             "ok": True,
             "status": res.get("status"),
@@ -590,6 +628,7 @@ class ByzeStratumAdapter:
             "submit_result": submit_result,
             "error": None,
             "block_hash": block_hash,
+            "share": False,
         }
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -746,8 +785,8 @@ class ByzeStratumAdapter:
                                     worker_name,
                                 )
                             else:
-                                self.logger.info(
-                                    "block candidate accepted: peer=%s wallet=%s worker=%s path=%s hash=%s",
+                                self.logger.warning(
+                                    "found-block-stratum-ok peer=%s wallet=%s worker=%s path=%s block_hash=%s",
                                     peer,
                                     state.wallet,
                                     worker_name,

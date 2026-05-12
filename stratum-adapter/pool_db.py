@@ -195,6 +195,18 @@ class PoolDatabase:
             sid = w.execute("SELECT last_insert_rowid()").fetchone()[0]
         return int(sid)
 
+    def update_share_outcome(
+        self,
+        share_id: int,
+        accepted: bool,
+        reject_reason: Optional[str] = None,
+    ) -> None:
+        with self._write() as w:
+            w.execute(
+                "UPDATE shares SET accepted = ?, reject_reason = ? WHERE id = ?",
+                (1 if accepted else 0, reject_reason, share_id),
+            )
+
     def sum_round_difficulty(self, round_id: int) -> float:
         cur = self._conn.cursor()
         cur.execute(
