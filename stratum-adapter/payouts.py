@@ -117,7 +117,7 @@ async def main() -> None:
     try:
         if args.sendmany:
             # sendmany "" {"addr":amount,...}
-            res = await rpc.call("sendmany", ["", {k: Decimal(v) for k, v in amounts.items()}])
+            res = await rpc.call("sendmany", ["", {k: str(v) for k, v in amounts.items()}])
         else:
             # fallback: create raw list; operator can copy-paste
             raise RuntimeError("Only --sendmany is supported for broadcast mode")
