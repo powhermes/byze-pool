@@ -1,0 +1,15 @@
+[Unit]
+Description=Byze pool automatic payout (dry-run unless POOL_PAYOUT_AUTO_SEND=1)
+After=network.target byze-stratum-adapter.service
+Wants=byze-stratum-adapter.service
+
+[Service]
+Type=oneshot
+User=byze
+WorkingDirectory=/home/byze/byze-pool
+EnvironmentFile=/home/byze/byze-pool/.env
+ExecStart=/home/byze/byze-pool/scripts/run-pool-payout.sh
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

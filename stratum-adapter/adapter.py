@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from api_app import create_api_app
+from api_app import create_api_app, pool_broadcast_loop
 from pool_db import PoolDatabase
 from pow import (
     block_header_from_hex,
@@ -123,10 +123,16 @@ class ByzeStratumAdapter:
         self.byze_rpc_timeout = env_float("BYZE_RPC_TIMEOUT_SECONDS", 10.0)
 
         pool_fee = env_float("POOL_FEE_PERCENT", 0.0)
+        pool_fee_wallet = env_str("POOL_FEE_WALLET", "")
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         default_db = os.path.join(repo_root, "data", "pool.db")
         db_path = env_str("POOL_SQLITE_PATH", default_db)
-        self.db = db if db is not None else PoolDatabase(db_path, pool_fee_percent=pool_fee)
+        self.db = (
+            db
+            if db is not None
+            else PoolDatabase(db_path, pool_fee_percent=pool_fee, pool_fee_wallet=pool_fee_wallet)
+        )
+        self.event_hub: Optional[Any] = None
         self.repo_root = repo_root
         rx_timeout = env_float("STRATUM_RXHASH_STARTUP_TIMEOUT", 600.0)
         self.rx, self.rx_backend = create_randomx_verifier(self.logger, repo_root, startup_timeout_s=rx_timeout)
@@ -143,6 +149,45 @@ class ByzeStratumAdapter:
         self.job_counter = 0
         self.ip_connections: Dict[str, int] = {}
         self.wallet_workers: Dict[str, int] = {}
+
+    async def _notify_share_accepted(self, state: ClientState, difficulty_units: float) -> None:
+        try:
+            self.db.record_hashrate_bucket(state.wallet, state.worker, difficulty_units)
+        except Exception as exc:
+            self.logger.debug("hashrate bucket failed: %s", exc)
+        hub = self.event_hub
+        if hub is None:
+            return
+        try:
+            await hub.publish(
+                {
+                    "type": "miner.stats",
+                    "wallet": state.wallet,
+                    "worker": state.worker,
+                    "difficulty_units": difficulty_units,
+                }
+            )
+        except Exception:
+            pass
+
+    async def _notify_block_found(self, block_hash: str, height: int, reward: int, wallet: str) -> None:
+        hub = self.event_hub
+        if hub is None:
+            return
+        try:
+            await hub.publish(
+                {
+                    "type": "pool.block",
+                    "data": {
+                        "block_hash": block_hash,
+                        "height": height,
+                        "reward_satoshi": reward,
+                        "miner_wallet": wallet,
+                    },
+                }
+            )
+        except Exception:
+            pass
 
     async def maybe_adjust_vardiff(self, writer: asyncio.StreamWriter, state: ClientState) -> None:
         if not self.vardiff_enabled:
@@ -533,6 +578,7 @@ class ByzeStratumAdapter:
                 True,
                 None,
             )
+            await self._notify_share_accepted(state, sd)
             return {
                 "ok": True,
                 "status": None,
@@ -622,6 +668,7 @@ class ByzeStratumAdapter:
         reward = int(tpl.get("coinbasevalue") or 0)
 
         self.db.update_share_outcome(block_share_id, accepted=True, reject_reason=None)
+        await self._notify_share_accepted(state, sd)
         try:
             self.db.distribute_prop_round(
                 round_id,
@@ -630,6 +677,7 @@ class ByzeStratumAdapter:
                 block_hash or "unknown",
                 state.wallet,
             )
+            await self._notify_block_found(block_hash or "unknown", height, reward, state.wallet)
         except Exception as exc:
             self.logger.error("PROP distribution failed: %s", exc)
 
@@ -889,6 +937,13 @@ class ByzeStratumAdapter:
                         self.db.apply_maturity_credit(bh)
                         self.db.update_block_confirmations(bh, conf, "confirmed")
                         self.logger.info("block matured: %s conf=%s", bh, conf)
+                        if self.event_hub is not None:
+                            try:
+                                await self.event_hub.publish(
+                                    {"type": "pool.maturity", "data": {"block_hash": bh, "confirmations": conf}}
+                                )
+                            except Exception:
+                                pass
                     except Exception as exc:
                         self.logger.error("apply maturity failed %s: %s", bh, exc)
                 else:
@@ -926,6 +981,8 @@ class ByzeStratumAdapter:
                 import uvicorn
 
                 app = create_api_app(self.db, self)
+                hub = app.state.event_hub
+                self.event_hub = hub
                 cfg = uvicorn.Config(
                     app,
                     host=self.api_bind,
@@ -936,6 +993,7 @@ class ByzeStratumAdapter:
                 uv_server = uvicorn.Server(cfg)
                 self.logger.info("pool API listening on http://%s:%s", self.api_bind, self.api_port)
                 tasks.append(asyncio.create_task(uv_server.serve()))
+                tasks.append(asyncio.create_task(pool_broadcast_loop(hub, self.db, self)))
             await asyncio.gather(*tasks)
 
 

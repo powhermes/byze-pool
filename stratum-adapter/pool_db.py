@@ -23,10 +23,41 @@ class PoolStats:
     connected_miners: int
 
 
+def _env_float(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    return default if value is None else float(value)
+
+
 class PoolDatabase:
-    def __init__(self, path: str, pool_fee_percent: float = 0.0) -> None:
+    def __init__(
+        self,
+        path: str,
+        pool_fee_percent: float = 0.0,
+        pool_fee_wallet: str = "",
+    ) -> None:
         self.path = path
         self.pool_fee_percent = pool_fee_percent
+        self.pool_fee_wallet = (pool_fee_wallet or os.environ.get("POOL_FEE_WALLET", "")).strip()
+        # Byze stratum difficulty is a network-target multiplier (see pow.share_targets), not
+        # classic "difficulty 1 = 2^32 hashes". Hashrate is calibrated from observed miner H/s.
+        ref_diff = _env_float("POOL_HASHRATE_REF_DIFFICULTY", 3456.0)
+        if ref_diff <= 0:
+            ref_diff = 3456.0
+        hashes_per_share = _env_float("POOL_HASHRATE_HASHES_PER_SHARE", 8000.0)
+        if os.environ.get("POOL_HASHRATE_MULTIPLIER", "").strip():
+            # Legacy override: direct H/s scale per (difficulty_units/sec), not 2^32.
+            self.hashrate_scale = _env_float("POOL_HASHRATE_MULTIPLIER", hashes_per_share / ref_diff)
+        else:
+            self.hashrate_scale = hashes_per_share / ref_diff
+        self.hashrate_ref_difficulty = ref_diff
+        self.hashrate_hashes_per_share = hashes_per_share
+        self.hashrate_buckets_enable = os.environ.get("POOL_HASHRATE_BUCKETS_ENABLE", "0").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+        )
+        self.block_time_target = _env_float("POOL_BLOCK_TIME_TARGET_SECONDS", 600.0)
+        self.coinbase_maturity = int(os.environ.get("POOL_COINBASE_MATURITY", "100"))
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -34,6 +65,7 @@ class PoolDatabase:
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+        self._init_hashrate_epoch()
 
     def close(self) -> None:
         self._conn.close()
@@ -130,6 +162,14 @@ class PoolDatabase:
               amount_satoshi INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_fee_block ON fee_credits(block_hash);
+            CREATE TABLE IF NOT EXISTS hashrate_buckets (
+              bucket_ts INTEGER NOT NULL,
+              wallet TEXT NOT NULL,
+              worker TEXT NOT NULL,
+              difficulty_units REAL NOT NULL,
+              PRIMARY KEY (bucket_ts, wallet, worker)
+            );
+            CREATE INDEX IF NOT EXISTS idx_shares_wallet_worker_ts ON shares(wallet, worker, ts);
             """
         )
         self._conn.commit()
@@ -265,6 +305,20 @@ class PoolDatabase:
                     "INSERT INTO fee_credits (ts, round_id, block_hash, amount_satoshi) VALUES (?, ?, ?, ?)",
                     (now, round_id, block_hash, pool_cut),
                 )
+                if self.pool_fee_wallet:
+                    w.execute(
+                        """
+                        INSERT INTO miner_rewards (wallet, immature_satoshi, confirmed_satoshi)
+                        VALUES (?, ?, 0)
+                        ON CONFLICT(wallet) DO UPDATE SET
+                          immature_satoshi = immature_satoshi + excluded.immature_satoshi
+                        """,
+                        (self.pool_fee_wallet, pool_cut),
+                    )
+                    w.execute(
+                        "INSERT INTO immature_credits (block_hash, wallet, amount_satoshi, cleared) VALUES (?, ?, ?, 0)",
+                        (block_hash, self.pool_fee_wallet, pool_cut),
+                    )
             rows = self.wallet_round_shares(round_id)
             for wallet, units in rows:
                 amt = int(Decimal(distributable) * Decimal(str(units)) / total_units)
@@ -474,3 +528,415 @@ class PoolDatabase:
 
     def confirm_payout(self, payout_id: int, txid: str) -> None:
         self.mark_payout_sent(payout_id, txid)
+
+    def meta_get(self, key: str, default: str = "") -> str:
+        cur = self._conn.cursor()
+        cur.execute("SELECT v FROM meta WHERE k = ?", (key,))
+        row = cur.fetchone()
+        return str(row[0]) if row else default
+
+    def meta_set(self, key: str, value: str) -> None:
+        with self._write() as w:
+            w.execute(
+                "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                (key, value),
+            )
+
+    def _init_hashrate_epoch(self) -> None:
+        """Optional epoch: only count shares after stats_since for hashrate windows."""
+        env_since = os.environ.get("POOL_HASHRATE_STATS_SINCE", "").strip()
+        if env_since:
+            self.meta_set("pool.hashrate.stats_since", str(int(env_since)))
+
+    def hashrate_stats_since(self) -> int:
+        raw = os.environ.get("POOL_HASHRATE_STATS_SINCE", "").strip()
+        if raw:
+            try:
+                return int(raw)
+            except ValueError:
+                pass
+        meta = self.meta_get("pool.hashrate.stats_since", "0").strip()
+        try:
+            return int(meta) if meta else 0
+        except ValueError:
+            return 0
+
+    def reset_hashrate_metrics(self, epoch_ts: Optional[int] = None) -> Dict[str, Any]:
+        """Drop legacy bucket aggregates and start hashrate windows from epoch (shares kept for PROP)."""
+        epoch = int(epoch_ts or time.time())
+        with self._write() as w:
+            w.execute("DELETE FROM hashrate_buckets")
+            deleted = w.execute("SELECT changes()").fetchone()[0]
+        self.meta_set("pool.hashrate.stats_since", str(epoch))
+        self.meta_set("pool.hashrate.model", "byze_stratum_difficulty_v2")
+        return {"stats_since": epoch, "buckets_deleted": int(deleted)}
+
+    def hashrate_buckets_summary(self) -> Dict[str, Any]:
+        cur = self._conn.cursor()
+        cur.execute("SELECT COUNT(*), COALESCE(SUM(difficulty_units), 0) FROM hashrate_buckets")
+        row = cur.fetchone()
+        return {"rows": int(row[0]), "difficulty_units_sum": float(row[1])}
+
+    def record_hashrate_bucket(self, wallet: str, worker: str, difficulty_units: float, ts: Optional[int] = None) -> None:
+        if not self.hashrate_buckets_enable or not wallet or difficulty_units <= 0:
+            return
+        bucket_ts = int((ts or int(time.time())) // 60 * 60)
+        with self._write() as w:
+            w.execute(
+                """
+                INSERT INTO hashrate_buckets (bucket_ts, wallet, worker, difficulty_units)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(bucket_ts, wallet, worker) DO UPDATE SET
+                  difficulty_units = difficulty_units + excluded.difficulty_units
+                """,
+                (bucket_ts, wallet, worker or "default", difficulty_units),
+            )
+
+    def _sum_accepted_difficulty_in_window(self, window_seconds: int) -> Tuple[float, int, int]:
+        """Sum difficulty units, share count, and effective window seconds (respects stats_since epoch)."""
+        now = int(time.time())
+        since = now - window_seconds
+        epoch = self.hashrate_stats_since()
+        effective_since = max(since, epoch) if epoch > 0 else since
+        effective_window = max(0, now - effective_since)
+        cur = self._conn.cursor()
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(difficulty_units), 0), COUNT(*)
+            FROM shares WHERE accepted = 1 AND ts >= ?
+            """,
+            (effective_since,),
+        )
+        row = cur.fetchone()
+        return float(row[0]), int(row[1]), int(effective_window)
+
+    def _min_effective_window_seconds(self, window_seconds: int) -> int:
+        """Avoid spikes right after epoch reset or sparse windows."""
+        if window_seconds <= 60:
+            return 15
+        if window_seconds <= 3600:
+            return 300
+        return 1800
+
+    def pool_hashrate_hs(self, window_seconds: int) -> float:
+        """
+        Estimate pool H/s from accepted shares.
+
+        Each share at pool difficulty D represents ~ (hashes_per_share * D / ref_D) hashes.
+        Uses effective window length when stats_since is newer than the requested window.
+        """
+        if window_seconds <= 0:
+            return 0.0
+        units, _count, effective_window = self._sum_accepted_difficulty_in_window(window_seconds)
+        min_eff = self._min_effective_window_seconds(window_seconds)
+        if units <= 0 or effective_window < min_eff:
+            return 0.0
+        return (units / float(effective_window)) * self.hashrate_scale
+
+    def pool_hashrate_window_detail(self, window_seconds: int) -> Dict[str, Any]:
+        units, shares, effective_window = self._sum_accepted_difficulty_in_window(window_seconds)
+        min_eff = self._min_effective_window_seconds(window_seconds)
+        hps = self.pool_hashrate_hs(window_seconds)
+        return {
+            "window_seconds": window_seconds,
+            "effective_seconds": effective_window,
+            "min_effective_seconds": min_eff,
+            "ready": effective_window >= min_eff and shares > 0,
+            "shares": shares,
+            "difficulty_units": units,
+            "hashrate_hs": round(hps, 2),
+        }
+
+    def update_luck_meta(self, network_difficulty: Optional[float] = None) -> Dict[str, Any]:
+        cur = self._conn.cursor()
+        window_blocks = int(os.environ.get("POOL_LUCK_WINDOW_BLOCKS", "50"))
+        cur.execute("SELECT COUNT(*) FROM found_blocks WHERE status IN ('immature', 'confirmed')")
+        blocks_found = int(cur.fetchone()[0])
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(difficulty_units), 0)
+            FROM shares WHERE accepted = 1 AND ts >= ?
+            """,
+            (int(time.time()) - 86400 * 7,),
+        )
+        pool_work_7d = float(cur.fetchone()[0])
+        luck_percent = 100.0
+        if network_difficulty and network_difficulty > 0 and pool_work_7d > 0:
+            # Expected blocks ~ pool_work / network_difficulty (share-diff units vs chain diff).
+            expected = pool_work_7d / float(network_difficulty)
+            if expected > 0:
+                luck_percent = round((blocks_found / expected) * 100.0, 2)
+        payload = {
+            "window_blocks": window_blocks,
+            "blocks_found": blocks_found,
+            "percent": luck_percent,
+            "updated_at": int(time.time()),
+        }
+        self.meta_set("pool.luck.percent", str(luck_percent))
+        self.meta_set("pool.luck.updated_at", str(payload["updated_at"]))
+        return payload
+
+    def get_extended_stats(
+        self,
+        connected_miners: int,
+        live_workers: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        base = self.get_stats_snapshot(connected_miners)
+        cur = self._conn.cursor()
+        rid = int(base["active_round_id"])
+        cur.execute(
+            "SELECT COALESCE(SUM(difficulty_units), 0), COUNT(*) FROM shares WHERE round_id = ? AND accepted = 1",
+            (rid,),
+        )
+        round_units, round_shares = cur.fetchone()
+        cur.execute("SELECT COUNT(*) FROM found_blocks WHERE status = 'immature'")
+        immature_blocks = int(cur.fetchone()[0])
+        cur.execute(
+            "SELECT height, block_hash, found_at, status FROM found_blocks ORDER BY height DESC LIMIT 1"
+        )
+        last = cur.fetchone()
+        cur.execute("SELECT COALESCE(SUM(amount_satoshi), 0) FROM fee_credits")
+        fee_total = int(cur.fetchone()[0])
+        luck = {
+            "percent": float(self.meta_get("pool.luck.percent", "100") or "100"),
+            "updated_at": int(self.meta_get("pool.luck.updated_at", "0") or "0"),
+        }
+        hashrate = {
+            "1m": round(self.pool_hashrate_hs(60), 2),
+            "1h": round(self.pool_hashrate_hs(3600), 2),
+            "24h": round(self.pool_hashrate_hs(86400), 2),
+        }
+        epoch = self.hashrate_stats_since()
+        base.update(
+            {
+                "scheme": "PROP",
+                "pool_fee_wallet": self.pool_fee_wallet,
+                "hashrate": hashrate,
+                "hashrate_model": {
+                    "method": "byze_stratum_difficulty",
+                    "ref_difficulty": self.hashrate_ref_difficulty,
+                    "hashes_per_share_at_ref": self.hashrate_hashes_per_share,
+                    "scale_hps_per_difficulty_per_sec": self.hashrate_scale,
+                    "stats_since": epoch if epoch > 0 else None,
+                    "buckets_enabled": self.hashrate_buckets_enable,
+                    "windows": {
+                        "1m": self.pool_hashrate_window_detail(60),
+                        "1h": self.pool_hashrate_window_detail(3600),
+                        "24h": self.pool_hashrate_window_detail(86400),
+                    },
+                },
+                "luck": luck,
+                "round": {
+                    "id": rid,
+                    "accepted_shares": int(round_shares),
+                    "difficulty_units": float(round_units),
+                },
+                "blocks": {
+                    "immature": immature_blocks,
+                    "last_height": int(last[0]) if last else None,
+                    "last_hash": str(last[1]) if last else None,
+                    "last_at": int(last[2]) if last else None,
+                    "last_status": str(last[3]) if last else None,
+                },
+                "fee_credits_total_satoshi": fee_total,
+                "live_workers": live_workers or [],
+            }
+        )
+        return base
+
+    def miner_workers(self, wallet: str) -> List[Dict[str, Any]]:
+        cur = self._conn.cursor()
+        cur.execute(
+            """
+            SELECT worker,
+                   COALESCE(SUM(difficulty_units), 0) AS units,
+                   COUNT(*) AS shares,
+                   MAX(ts) AS last_ts
+            FROM shares
+            WHERE wallet = ? AND accepted = 1
+            GROUP BY worker
+            ORDER BY units DESC
+            """,
+            (wallet,),
+        )
+        return [
+            {
+                "worker": str(r[0]),
+                "difficulty_units": float(r[1]),
+                "accepted_shares": int(r[2]),
+                "last_share_at": int(r[3]),
+            }
+            for r in cur.fetchall()
+        ]
+
+    def list_top_miners(self, window_seconds: int = 86400, limit: int = 50) -> List[Dict[str, Any]]:
+        since = int(time.time()) - window_seconds
+        cur = self._conn.cursor()
+        cur.execute(
+            """
+            SELECT wallet,
+                   COALESCE(SUM(difficulty_units), 0) AS units,
+                   COUNT(*) AS shares
+            FROM shares
+            WHERE accepted = 1 AND ts >= ?
+            GROUP BY wallet
+            ORDER BY units DESC
+            LIMIT ?
+            """,
+            (since, limit),
+        )
+        return [
+            {"wallet": str(r[0]), "difficulty_units": float(r[1]), "accepted_shares": int(r[2])}
+            for r in cur.fetchall()
+        ]
+
+    def active_round_detail(self) -> Dict[str, Any]:
+        rid = self.get_active_round_id()
+        cur = self._conn.cursor()
+        cur.execute("SELECT * FROM rounds WHERE id = ?", (rid,))
+        row = cur.fetchone()
+        wallets = [
+            {"wallet": w, "difficulty_units": u, "share_percent": 0.0}
+            for w, u in self.wallet_round_shares(rid)
+        ]
+        total = sum(x["difficulty_units"] for x in wallets) or 1.0
+        for item in wallets:
+            item["share_percent"] = round(100.0 * item["difficulty_units"] / total, 4)
+        return {"round": dict(row) if row else {"id": rid}, "wallets": wallets}
+
+    def list_rounds(self, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
+        cur = self._conn.cursor()
+        cur.execute(
+            "SELECT * FROM rounds ORDER BY id DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def list_payouts_for_wallet(self, wallet: str, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
+        cur = self._conn.cursor()
+        cur.execute(
+            "SELECT * FROM payouts WHERE wallet = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+            (wallet, limit, offset),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def miner_estimate(
+        self,
+        wallet: str,
+        min_payout_satoshi: int,
+        estimated_block_reward: int = 0,
+    ) -> Dict[str, Any]:
+        summary = self.miner_summary(wallet)
+        rid = self.get_active_round_id()
+        wallets = dict(self.wallet_round_shares(rid))
+        wallet_units = float(wallets.get(wallet, 0.0))
+        total_units = float(self.sum_round_difficulty(rid)) or 1.0
+        fee = Decimal(str(self.pool_fee_percent)) / Decimal(100)
+        distributable = int(Decimal(estimated_block_reward) * (Decimal(1) - fee)) if estimated_block_reward else 0
+        est_block_credit = (
+            int(Decimal(distributable) * Decimal(str(wallet_units)) / Decimal(str(total_units)))
+            if distributable > 0 and wallet_units > 0
+            else 0
+        )
+        cur = self._conn.cursor()
+        cur.execute(
+            "SELECT block_hash, amount_satoshi FROM immature_credits WHERE wallet = ? AND cleared = 0",
+            (wallet,),
+        )
+        pending_blocks = [{"block_hash": str(r[0]), "amount_satoshi": int(r[1])} for r in cur.fetchall()]
+        confirmed = int(summary["confirmed_satoshi"])
+        eta_payout_seconds: Optional[int] = None
+        if confirmed >= min_payout_satoshi:
+            eta_payout_seconds = 0
+        maturity_eta = int(self.coinbase_maturity * self.block_time_target)
+        return {
+            **summary,
+            "pending_immature_blocks": pending_blocks,
+            "estimated_next_block_credit_satoshi": est_block_credit,
+            "round_share_percent": round(100.0 * wallet_units / total_units, 4),
+            "min_payout_satoshi": min_payout_satoshi,
+            "eta_confirm_seconds": maturity_eta,
+            "eta_payout_seconds": eta_payout_seconds,
+            "next_payout_amount_satoshi": confirmed if confirmed >= min_payout_satoshi else None,
+        }
+
+    def admin_summary(self) -> Dict[str, Any]:
+        cur = self._conn.cursor()
+        cur.execute("SELECT COALESCE(SUM(amount_satoshi), 0) FROM fee_credits")
+        fee_ledger = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM payouts WHERE status = 'requested'")
+        pending_payouts = int(cur.fetchone()[0])
+        cur.execute("SELECT COALESCE(SUM(amount_satoshi), 0) FROM payouts WHERE status = 'requested'")
+        pending_sats = int(cur.fetchone()[0])
+        fee_wallet_bal = {"immature_satoshi": 0, "confirmed_satoshi": 0}
+        if self.pool_fee_wallet:
+            cur.execute(
+                "SELECT immature_satoshi, confirmed_satoshi FROM miner_rewards WHERE wallet = ?",
+                (self.pool_fee_wallet,),
+            )
+            row = cur.fetchone()
+            if row:
+                fee_wallet_bal = {"immature_satoshi": int(row[0]), "confirmed_satoshi": int(row[1])}
+        return {
+            "fee_credits_ledger_satoshi": fee_ledger,
+            "fee_wallet": self.pool_fee_wallet,
+            "fee_wallet_balances": fee_wallet_bal,
+            "pending_payouts": pending_payouts,
+            "pending_payout_satoshi": pending_sats,
+            "pool_fee_percent": self.pool_fee_percent,
+        }
+
+    def reconcile(self) -> Dict[str, Any]:
+        cur = self._conn.cursor()
+        cur.execute("SELECT COALESCE(SUM(amount_satoshi), 0) FROM immature_credits WHERE cleared = 0")
+        immature_credits_sum = int(cur.fetchone()[0])
+        cur.execute("SELECT COALESCE(SUM(immature_satoshi), 0) FROM miner_rewards")
+        immature_bal_sum = int(cur.fetchone()[0])
+        cur.execute("SELECT COALESCE(SUM(amount_satoshi), 0) FROM fee_credits")
+        fee_ledger = int(cur.fetchone()[0])
+        issues: List[str] = []
+        if immature_credits_sum != immature_bal_sum:
+            issues.append(
+                f"immature mismatch: credits={immature_credits_sum} balances={immature_bal_sum}"
+            )
+        if self.pool_fee_wallet:
+            cur.execute(
+                "SELECT immature_satoshi FROM miner_rewards WHERE wallet = ?",
+                (self.pool_fee_wallet,),
+            )
+            row = cur.fetchone()
+            fee_imm = int(row[0]) if row else 0
+            if fee_imm < fee_ledger:
+                issues.append(f"fee wallet immature {fee_imm} < fee ledger {fee_ledger}")
+        return {
+            "ok": len(issues) == 0,
+            "issues": issues,
+            "immature_credits_sum": immature_credits_sum,
+            "immature_balances_sum": immature_bal_sum,
+            "fee_credits_ledger_satoshi": fee_ledger,
+        }
+
+    def list_fee_credits(self, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
+        cur = self._conn.cursor()
+        cur.execute(
+            "SELECT * FROM fee_credits ORDER BY id DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def plan_payouts(self, min_confirmed_satoshi: int, max_payouts: int) -> List[Dict[str, Any]]:
+        cur = self._conn.cursor()
+        cur.execute(
+            """
+            SELECT wallet, confirmed_satoshi
+            FROM miner_rewards
+            WHERE confirmed_satoshi >= ? AND wallet != ?
+            ORDER BY confirmed_satoshi DESC
+            LIMIT ?
+            """,
+            (min_confirmed_satoshi, self.pool_fee_wallet or "", max_payouts),
+        )
+        return [
+            {"wallet": str(r[0]), "amount_satoshi": int(r[1])}
+            for r in cur.fetchall()
+        ]

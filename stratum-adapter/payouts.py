@@ -82,7 +82,11 @@ async def main() -> None:
     ap.add_argument("--sendmany", action="store_true", help="Use sendmany \"\" {addr:amount,...} (recommended)")
     args = ap.parse_args()
 
-    db = PoolDatabase(args.db, pool_fee_percent=env_float("POOL_FEE_PERCENT", 0.0))
+    db = PoolDatabase(
+        args.db,
+        pool_fee_percent=env_float("POOL_FEE_PERCENT", 0.0),
+        pool_fee_wallet=env_str("POOL_FEE_WALLET", ""),
+    )
     rpc = ByzeRpc()
 
     plan = plan_payouts(db, min_confirmed_satoshi=args.min, max_payouts=args.max)

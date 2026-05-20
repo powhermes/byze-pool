@@ -129,23 +129,55 @@ Notes:
 
 ## Nginx integration with existing frontend
 
-If your UI is already served by Nginx (e.g. `pool.byze.org`), add:
-
-- `location /api/pool/healthz` (public) -> proxies to sidecar `/healthz`
-- `location /api/pool/submit-candidate` (restricted) -> localhost-only + proxies to sidecar `/submit-candidate`
-
-Use `scripts/install-nginx-route.sh` to append a ready-made snippet into `/etc/nginx/sites-available/pool.byze.org`.
-
-To serve a lightweight public status webpage at `/pool` without replacing your existing frontend root routes:
+Public pool API (REST + WebSocket) runs on the stratum adapter (`POOL_API_PORT`, default `8086`). Block submission stays on the sidecar (`8085`, localhost-only).
 
 ```bash
+# Add WebSocket map once in nginx http {} (see nginx/pool-ws-map.conf)
+sudo bash ./scripts/install-nginx-route.sh
 sudo bash ./scripts/deploy-web-assets.sh
 sudo bash ./scripts/install-nginx-web-route.sh
-sudo nginx -t
-sudo systemctl reload nginx
+sudo nginx -t && sudo systemctl reload nginx
 ```
 
-The page will be served from `web/` and polls `/api/pool/healthz`.
+Routes:
+
+- `/api/pool/healthz` → pool API (chain height)
+- `/api/pool/*` → pool API (stats, miners, blocks, payouts, `/ws`)
+- `/api/pool/submit-candidate` → sidecar (127.0.0.1 only)
+- `/pool/` → static dashboard (`web/`)
+
+## Public pool API
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /api/pool/stats` | Pool hashrate, luck, round, blocks |
+| `GET /api/pool/network` | Daemon chain info |
+| `GET /api/pool/miner/{wallet}` | Balances + workers |
+| `GET /api/pool/miner/{wallet}/estimate` | Payout / round estimates |
+| `GET /api/pool/blocks` | Found blocks (+ explorer URLs if configured) |
+| `GET /api/pool/payouts` | Payment history |
+| `WS /api/pool/ws` | Live `pool.stats` events |
+| `GET /api/pool/admin/*` | Requires `X-Pool-Admin-Key` |
+
+Set `POOL_FEE_WALLET` to the pool treasury address (fee immature/confirmed credits). Reconcile:
+
+```bash
+./scripts/pool-reconcile.py --db "$POOL_SQLITE_PATH"
+```
+
+Hashrate windows use accepted **shares** (not `hashrate_buckets`). Long windows can look high after vardiff spikes; reset the display epoch after calibration changes:
+
+```bash
+./scripts/pool-reset-hashrate-metrics.py --db "$POOL_SQLITE_PATH"
+sudo systemctl restart byze-stratum-adapter.service   # optional; meta is live immediately
+```
+
+Optional scheduled payout dry-run (enable send with `POOL_PAYOUT_AUTO_SEND=1`):
+
+```bash
+sudo cp systemd/byze-pool-payout.{service,timer} /etc/systemd/system/
+sudo systemctl enable --now byze-pool-payout.timer
+```
 
 ## Overload controls included
 
