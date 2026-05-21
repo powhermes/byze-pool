@@ -9,19 +9,21 @@
 <body>
   <nav class="topnav">
     <a href="#/" class="brand">Byze Pool</a>
-    <a href="#/">Dashboard</a>
-    <a href="#/blocks">Blocks</a>
-    <a href="#/payments">Payments</a>
-    <a href="#/help">Help</a>
-    <a href="#/admin" class="admin-link">Admin</a>
+    <a href="#/" data-nav="home">Dashboard</a>
+    <a href="#/blocks" data-nav="blocks">Blocks</a>
+    <a href="#/payments" data-nav="payments">Payments</a>
+    <a href="#/help" data-nav="help">Help</a>
+    <a href="#/admin" class="admin-link" data-nav="admin">Admin</a>
     <span id="ws-indicator" class="ws-dot" title="Live feed">●</span>
+    <span id="last-updated" class="last-updated"></span>
   </nav>
 
   <main id="app" class="container"></main>
 
   <footer class="footer">
-    <span>PROP rewards</span>
+    <span id="footer-scheme">PROP</span>
     <span id="footer-fee"></span>
+    <span id="footer-chain"></span>
   </footer>
 
   <script src="/pool/assets/app.js"></script>
