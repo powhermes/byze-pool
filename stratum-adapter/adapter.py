@@ -440,7 +440,10 @@ class ByzeStratumAdapter:
 
         job = self.current_job
         if submit_job_id:
-            job = self.jobs_by_id.get(submit_job_id) or job
+            cached = self.jobs_by_id.get(submit_job_id)
+            if not cached:
+                return {"ok": False, "error": f"stale job: unknown job_id {submit_job_id}"}
+            job = cached
         if not job:
             return {"ok": False, "error": "no active job"}
 
