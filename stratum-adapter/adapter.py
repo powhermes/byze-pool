@@ -14,6 +14,15 @@ import httpx
 
 from api_app import create_api_app, pool_broadcast_loop
 from pool_db import PoolDatabase
+from vardiff import (
+    VardiffConfig,
+    WorkerVardiffState,
+    adjust_difficulty,
+    pool_pressure_multiplier,
+    record_share,
+    shares_per_minute,
+    warmstart_difficulty,
+)
 from pow import (
     block_header_from_hex,
     create_randomx_verifier,
@@ -56,8 +65,7 @@ class ClientState:
     window_started_at: float = 0.0
     msg_count_in_window: int = 0
     stratum_difficulty: float = 1024.0
-    vardiff_share_times: List[float] = field(default_factory=list)
-    vardiff_last_tune: float = 0.0
+    vardiff: WorkerVardiffState = field(default_factory=WorkerVardiffState)
 
 
 class ByzeStratumAdapter:
@@ -76,9 +84,9 @@ class ByzeStratumAdapter:
 
         self.bind_host = env_str("STRATUM_BIND_HOST", "0.0.0.0")
         self.bind_port = env_int("STRATUM_PORT", 3333)
-        self.max_clients = env_int("STRATUM_MAX_CLIENTS", 100)
-        self.max_connections_per_ip = env_int("STRATUM_MAX_CONNECTIONS_PER_IP", 3)
-        self.max_workers_per_wallet = env_int("STRATUM_MAX_WORKERS_PER_WALLET", 5)
+        self.max_clients = env_int("STRATUM_MAX_CLIENTS", 500)
+        self.max_connections_per_ip = env_int("STRATUM_MAX_CONNECTIONS_PER_IP", 20)
+        self.max_workers_per_wallet = env_int("STRATUM_MAX_WORKERS_PER_WALLET", 20)
         self.max_submit_len = env_int("STRATUM_MAX_SUBMIT_LEN", 4_000_000)
         self.job_refresh_seconds = env_float("STRATUM_JOB_REFRESH_SECONDS", 15.0)
         # Keep old job ids long enough for in-flight mining.submit (miner may lag ~1 job refresh).
@@ -93,14 +101,29 @@ class ByzeStratumAdapter:
         self.message_window_seconds = env_float("STRATUM_MESSAGE_WINDOW_SECONDS", 1.0)
         self.initial_share_difficulty = env_float("STRATUM_FIXED_SHARE_DIFFICULTY", 1024.0)
         self.socket_read_limit = env_int("STRATUM_SOCKET_READ_LIMIT", 16384)
-        self.vardiff_enabled = env_str("STRATUM_VARDIFF_ENABLE", "1").strip().lower() not in ("0", "false", "no")
-        self.vardiff_target_spm = env_float("STRATUM_VARDIFF_TARGET_SHARES_PER_MIN", 12.0)
-        self.vardiff_window_seconds = env_float("STRATUM_VARDIFF_WINDOW_SECONDS", 90.0)
-        self.vardiff_retarget_seconds = env_float("STRATUM_VARDIFF_RETARGET_SECONDS", 45.0)
-        self.vardiff_min = max(1.0, env_float("STRATUM_VARDIFF_MIN", 1.0))
-        self.vardiff_max = max(self.vardiff_min, env_float("STRATUM_VARDIFF_MAX", 524288.0))
-        self.vardiff_up_factor = env_float("STRATUM_VARDIFF_UP_FACTOR", 1.5)
-        self.vardiff_down_factor = env_float("STRATUM_VARDIFF_DOWN_FACTOR", 1.0 / 1.5)
+        self.vardiff_cfg = VardiffConfig(
+            enabled=env_str("STRATUM_VARDIFF_ENABLE", "1").strip().lower() not in ("0", "false", "no"),
+            target_spm=env_float("STRATUM_VARDIFF_TARGET_SHARES_PER_MIN", 8.0),
+            window_seconds=env_float("STRATUM_VARDIFF_WINDOW_SECONDS", 120.0),
+            retarget_up_seconds=env_float("STRATUM_VARDIFF_RETARGET_UP_SECONDS", 90.0),
+            retarget_down_seconds=env_float("STRATUM_VARDIFF_RETARGET_DOWN_SECONDS", 30.0),
+            min_diff=max(1.0, env_float("STRATUM_VARDIFF_MIN", 256.0)),
+            max_diff=max(256.0, env_float("STRATUM_VARDIFF_MAX", 8192.0)),
+            up_factor=env_float("STRATUM_VARDIFF_UP_FACTOR", 1.12),
+            down_factor=env_float("STRATUM_VARDIFF_DOWN_FACTOR", 0.82),
+            up_ratio=env_float("STRATUM_VARDIFF_UP_RATIO", 1.35),
+            down_ratio=env_float("STRATUM_VARDIFF_DOWN_RATIO", 0.75),
+            idle_decay_seconds=env_float("STRATUM_VARDIFF_IDLE_DECAY_SECONDS", 120.0),
+            idle_decay_factor=env_float("STRATUM_VARDIFF_IDLE_DECAY_FACTOR", 0.75),
+            ema_alpha=env_float("STRATUM_VARDIFF_EMA_ALPHA", 0.30),
+            initial_difficulty=self.initial_share_difficulty,
+            warmstart_median=env_str("STRATUM_VARDIFF_WARMSTART_MEDIAN", "1").strip().lower()
+            not in ("0", "false", "no"),
+            pool_max_shares_per_min=env_float("STRATUM_POOL_MAX_SHARES_PER_MIN", 0.0),
+            pool_pressure_up=env_float("STRATUM_POOL_PRESSURE_UP_FACTOR", 1.10),
+            pool_pressure_down=env_float("STRATUM_POOL_PRESSURE_DOWN_FACTOR", 0.95),
+        )
+        self.vardiff_maintenance_seconds = env_float("STRATUM_VARDIFF_MAINTENANCE_SECONDS", 30.0)
         self.debug_share_validation = env_str("STRATUM_DEBUG_SHARE_VALIDATION", "0").strip().lower() in (
             "1",
             "true",
@@ -190,34 +213,44 @@ class ByzeStratumAdapter:
         except Exception:
             pass
 
-    async def maybe_adjust_vardiff(self, writer: asyncio.StreamWriter, state: ClientState) -> None:
-        if not self.vardiff_enabled:
+    def _active_authorized_states(self) -> List[ClientState]:
+        return [st for st in self.clients.values() if st.authorized and st.wallet]
+
+    def _pool_vardiff_pressure(self) -> float:
+        states = self._active_authorized_states()
+        if not states:
+            return 1.0
+        now = time.monotonic()
+        total_spm = sum(
+            shares_per_minute(st.vardiff.share_times, now, self.vardiff_cfg.window_seconds) for st in states
+        )
+        return pool_pressure_multiplier(self.vardiff_cfg, total_spm, len(states))
+
+    async def _apply_vardiff(self, writer: asyncio.StreamWriter, state: ClientState, *, force_idle: bool = False) -> None:
+        if not self.vardiff_cfg.enabled:
             return
         now = time.monotonic()
-        if now - state.vardiff_last_tune < self.vardiff_retarget_seconds:
-            return
-        state.vardiff_last_tune = now
-        w = max(1.0, self.vardiff_window_seconds)
-        recent = [t for t in state.vardiff_share_times if now - t <= w]
-        spm = len(recent) / (w / 60.0)
-        target = max(0.1, self.vardiff_target_spm)
-        old = float(state.stratum_difficulty)
-        new = old
-        if spm > target * 1.25:
-            new = min(old * self.vardiff_up_factor, self.vardiff_max)
-        elif spm < target * 0.65:
-            new = max(old * self.vardiff_down_factor, self.vardiff_min)
-        new_i, old_i = int(new), int(old)
-        if new_i != old_i:
-            state.stratum_difficulty = float(max(new_i, int(self.vardiff_min)))
+        pressure = self._pool_vardiff_pressure()
+        new_i, reason = adjust_difficulty(
+            state.stratum_difficulty,
+            state.vardiff,
+            self.vardiff_cfg,
+            now,
+            pool_multiplier=pressure,
+            force_idle_decay=force_idle,
+        )
+        old_i = int(state.stratum_difficulty)
+        if reason and new_i != old_i:
+            state.stratum_difficulty = float(new_i)
             self.logger.info(
-                "vardiff peer=%s wallet=%s spm=%.2f target=%.2f difficulty %s -> %s",
+                "vardiff peer=%s wallet=%s worker=%s %s difficulty %s -> %s pressure=%.3f",
                 state.ip,
                 state.wallet,
-                spm,
-                target,
+                state.worker,
+                reason,
                 old_i,
-                int(state.stratum_difficulty),
+                new_i,
+                pressure,
             )
             try:
                 await self.send_json(
@@ -226,6 +259,24 @@ class ByzeStratumAdapter:
                 )
             except Exception as exc:
                 self.logger.warning("vardiff set_difficulty failed: %s", exc)
+
+    async def maybe_adjust_vardiff(self, writer: asyncio.StreamWriter, state: ClientState) -> None:
+        await self._apply_vardiff(writer, state)
+
+    async def vardiff_maintenance_loop(self) -> None:
+        """Periodic idle decay + pool pressure for connected miners."""
+        interval = max(5.0, self.vardiff_maintenance_seconds)
+        while True:
+            await asyncio.sleep(interval)
+            if not self.vardiff_cfg.enabled:
+                continue
+            for writer, state in list(self.clients.items()):
+                if not state.authorized:
+                    continue
+                try:
+                    await self._apply_vardiff(writer, state, force_idle=False)
+                except Exception as exc:
+                    self.logger.debug("vardiff maintenance skip peer=%s: %s", state.ip, exc)
 
     @staticmethod
     def _peer_ip(peer: Any) -> str:
@@ -724,7 +775,6 @@ class ByzeStratumAdapter:
             connected_at=time.monotonic(),
             window_started_at=time.monotonic(),
             stratum_difficulty=float(self.initial_share_difficulty),
-            vardiff_last_tune=time.monotonic(),
         )
         self.clients[writer] = state
         self.logger.info("client connected: peer=%s active=%d ip_active=%d", peer, len(self.clients), self.ip_connections.get(ip, 0))
@@ -790,6 +840,14 @@ class ByzeStratumAdapter:
                             state.authorized = True
                             state.worker = worker
                             state.wallet = wallet
+                            active_diffs = [
+                                st.stratum_difficulty
+                                for w, st in self.clients.items()
+                                if w is not writer and st.authorized and st.wallet
+                            ]
+                            state.stratum_difficulty = float(
+                                warmstart_difficulty(self.vardiff_cfg, active_diffs)
+                            )
                             resp = {"id": req_id, "result": True, "error": None}
                             await self.send_json(
                                 writer,
@@ -847,9 +905,11 @@ class ByzeStratumAdapter:
                         worker_name = str(params[0]) if params else state.worker
                         if ok:
                             now_m = time.monotonic()
-                            state.vardiff_share_times.append(now_m)
-                            keep = self.vardiff_window_seconds * 3
-                            state.vardiff_share_times = [t for t in state.vardiff_share_times if now_m - t <= keep]
+                            record_share(state.vardiff, now_m)
+                            keep = self.vardiff_cfg.window_seconds * 3
+                            state.vardiff.share_times = [
+                                t for t in state.vardiff.share_times if now_m - t <= keep
+                            ]
                             await self.maybe_adjust_vardiff(writer, state)
                             if submit_res.get("share"):
                                 self.logger.info(
@@ -962,19 +1022,22 @@ class ByzeStratumAdapter:
             self.logger.error("initial job refresh failed (continuing in retry mode): %s", exc)
         asyncio.create_task(self.job_loop())
         asyncio.create_task(self.maturity_loop())
+        asyncio.create_task(self.vardiff_maintenance_loop())
         stratum_server = await asyncio.start_server(
             self.handle_client, self.bind_host, self.bind_port, limit=self.socket_read_limit
         )
         addrs = ", ".join(str(sock.getsockname()) for sock in (stratum_server.sockets or []))
         self.logger.info(
             "stratum listening on %s max_clients=%d per_ip=%d per_wallet=%d initial_diff=%.2f vardiff=%s "
-            "pool_fee=%.4f%% rx_backend=%s db=%s",
+            "vardiff_max=%.0f target_spm=%.1f pool_fee=%.4f%% rx_backend=%s db=%s",
             addrs,
             self.max_clients,
             self.max_connections_per_ip,
             self.max_workers_per_wallet,
             self.initial_share_difficulty,
-            "on" if self.vardiff_enabled else "off",
+            "on" if self.vardiff_cfg.enabled else "off",
+            self.vardiff_cfg.max_diff,
+            self.vardiff_cfg.target_spm,
             self.pool_fee_percent,
             self.rx_backend,
             getattr(self.db, "path", ""),

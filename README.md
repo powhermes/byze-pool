@@ -172,6 +172,23 @@ Hashrate windows use accepted **shares** (not `hashrate_buckets`). Long windows 
 sudo systemctl restart byze-stratum-adapter.service   # optional; meta is live immediately
 ```
 
+## Production vardiff
+
+Per-worker variable difficulty is implemented in `stratum-adapter/vardiff.py` and tuned via `.env`:
+
+| Setting | Default | Purpose |
+|---------|---------|---------|
+| `STRATUM_VARDIFF_TARGET_SHARES_PER_MIN` | `8` | Target accepted shares/min per worker |
+| `STRATUM_VARDIFF_MAX` | `8192` | Hard cap (prevents runaway pdiff on ~1 KH/s miners) |
+| `STRATUM_VARDIFF_UP_FACTOR` / `DOWN_FACTOR` | `1.12` / `0.82` | Slow up, fast down |
+| `STRATUM_VARDIFF_IDLE_DECAY_*` | `120s` / `0.75` | Lower difficulty when share rate drops |
+| `STRATUM_VARDIFF_WARMSTART_MEDIAN` | `1` | New miners start near pool median difficulty |
+| `STRATUM_POOL_MAX_SHARES_PER_MIN` | `0` (auto) | Pool-wide share budget; raises difficulty under load |
+
+When many miners disconnect, remaining workers decay via idle/low-SPM down-adjustment. When many join, warmstart + pool pressure prevent share floods from overwhelming the adapter.
+
+Production capacity defaults: `STRATUM_MAX_CLIENTS=500`, `STRATUM_MAX_CONNECTIONS_PER_IP=20`, `STRATUM_MAX_WORKERS_PER_WALLET=20`.
+
 Optional scheduled payout dry-run (enable send with `POOL_PAYOUT_AUTO_SEND=1`):
 
 ```bash
