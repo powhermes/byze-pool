@@ -81,7 +81,8 @@ class ByzeStratumAdapter:
         self.max_workers_per_wallet = env_int("STRATUM_MAX_WORKERS_PER_WALLET", 5)
         self.max_submit_len = env_int("STRATUM_MAX_SUBMIT_LEN", 4_000_000)
         self.job_refresh_seconds = env_float("STRATUM_JOB_REFRESH_SECONDS", 15.0)
-        self.job_grace_seconds = env_float("STRATUM_JOB_GRACE_SECONDS", max(30.0, self.job_refresh_seconds * 2))
+        # Keep old job ids long enough for in-flight mining.submit (miner may lag ~1 job refresh).
+        self.job_grace_seconds = env_float("STRATUM_JOB_GRACE_SECONDS", max(120.0, self.job_refresh_seconds * 8))
         self.read_timeout_seconds = env_float("STRATUM_READ_TIMEOUT_SECONDS", 30.0)
         # After mining.authorize, native miners may stay silent for a long time while
         # hashing; the subscribe/handshake timeout must not apply to that idle period.
