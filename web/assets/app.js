@@ -97,6 +97,78 @@ function el(tag, cls, html) {
   return n;
 }
 
+const MINER_REPO = "https://github.com/powhermes/byze-miner";
+const BUILD_CMD = `git clone ${MINER_REPO}.git
+cd byze-miner
+mkdir -p build
+cd build
+cmake ..
+make -j$(nproc)`;
+
+const RUN_CMD = `~/byze-miner/build/byze-miner \\
+  --pool pool.byze.org:3333 \\
+  --wallet YOUR_BYZE_ADDRESS \\
+  --worker worker1 \\
+  --threads 8`;
+
+const EXAMPLE_CMD = `~/byze-miner/build/byze-miner \\
+  --pool pool.byze.org:3333 \\
+  --wallet byz1p9f7l37lf9f2s48gy9awfz8p75yt58mw2urdn46507m6wwf9car8qur3xdj \\
+  --worker poolminer \\
+  --threads 8`;
+
+function mountCodeBlock(parent, label, code) {
+  const wrap = el("div", "cmd-block");
+  const head = el("div", "cmd-block-head");
+  head.appendChild(el("span", "cmd-label", label));
+  const copyBtn = el("button", "copy-btn");
+  copyBtn.type = "button";
+  copyBtn.textContent = "Copy";
+  copyBtn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      copyBtn.textContent = "Copied!";
+      setTimeout(() => {
+        copyBtn.textContent = "Copy";
+      }, 2000);
+    } catch (_) {
+      copyBtn.textContent = "Failed";
+      setTimeout(() => {
+        copyBtn.textContent = "Copy";
+      }, 2000);
+    }
+  };
+  head.appendChild(copyBtn);
+  const pre = el("pre", "cmd-pre");
+  pre.textContent = code;
+  wrap.appendChild(head);
+  wrap.appendChild(pre);
+  parent.appendChild(wrap);
+}
+
+function mountHowToMine(root) {
+  const sec = el("section", "card");
+  sec.id = "how-to-mine";
+  sec.innerHTML = `
+    <h2>How to Mine</h2>
+    <p class="subtle" style="margin-bottom:12px">
+      Connect the official <a href="${MINER_REPO}" target="_blank" rel="noopener">byze-miner</a>
+      to this pool. Use <strong>your own</strong> Byze wallet address for payouts — not the example below.
+    </p>
+    <ul class="mine-facts">
+      <li><strong>Pool URL:</strong> <span class="mono">pool.byze.org:3333</span></li>
+      <li><strong>Algorithm:</strong> RandomX</li>
+      <li><strong>Payout scheme:</strong> PROP</li>
+      <li><strong>Pool fee:</strong> 0.5%</li>
+      <li>Payouts are automatic after coinbase maturity</li>
+    </ul>
+  `;
+  mountCodeBlock(sec, "Build", BUILD_CMD);
+  mountCodeBlock(sec, "Run miner", RUN_CMD);
+  mountCodeBlock(sec, "Example", EXAMPLE_CMD);
+  root.appendChild(sec);
+}
+
 function statCard(label, value, sub = "") {
   const d = el("div", "stat");
   d.innerHTML = `<div class="k">${label}</div><div class="v">${value}</div>${sub ? `<div class="sub">${sub}</div>` : ""}`;
@@ -259,10 +331,7 @@ function mountHome(root) {
       <div id="top-miners"><p class="empty pulse">Loading…</p></div>
     </section>
 
-    <section class="card">
-      <h2>Connect</h2>
-      <pre id="stratum-snippet"></pre>
-    </section>
+    <div id="how-to-mine-mount"></div>
   `;
 
   $("#wallet-lookup-btn", root).onclick = () => {
@@ -272,10 +341,9 @@ function mountHome(root) {
   $("#wallet-lookup", root).onkeydown = (e) => {
     if (e.key === "Enter") $("#wallet-lookup-btn", root).click();
   };
-  $("#stratum-snippet", root).textContent =
-    `stratum+tcp://${location.hostname}:${STRATUM_PORT}\n` +
-    `Wallet: YOUR_ADDRESS.worker_name\n` +
-    `Pass: x`;
+
+  const howMount = $("#how-to-mine-mount", root);
+  if (howMount) mountHowToMine(howMount);
 
   loadTopMiners();
   refreshHomeLive();
@@ -581,6 +649,8 @@ function mountHelp(root) {
   root.innerHTML = `
     <h1>Mining help</h1>
     <p class="subtle">Byze RandomX · quantum-signed blocks · PROP pool</p>
+    <p class="subtle"><a href="#/">← Dashboard</a> includes step-by-step <strong>How to Mine</strong> with copy buttons.</p>
+    <div id="help-how-mount"></div>
     <section class="card">
       <h2>Stratum</h2>
       <pre>stratum+tcp://${location.hostname}:${STRATUM_PORT}
@@ -600,6 +670,8 @@ ${API}/payouts
 WS ${API}/ws</pre>
     </section>
   `;
+  const howMount = $("#help-how-mount", root);
+  if (howMount) mountHowToMine(howMount);
 }
 
 function mountAdmin(root) {
