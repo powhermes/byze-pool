@@ -4,6 +4,7 @@ SQLite persistence for pool accounting (shares, rounds, blocks, balances, payout
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -434,6 +435,51 @@ class PoolDatabase:
                 "UPDATE payouts SET txid = ?, status = 'sent' WHERE id = ?",
                 (txid, payout_id),
             )
+
+    def has_pending_payout_requests(self) -> bool:
+        cur = self._conn.cursor()
+        cur.execute("SELECT 1 FROM payouts WHERE status = 'requested' LIMIT 1")
+        return cur.fetchone() is not None
+
+    def recent_payout_plan_sent(self, plan_fingerprint: str, within_seconds: int) -> bool:
+        if within_seconds <= 0:
+            return False
+        cur = self._conn.cursor()
+        since = int(time.time()) - within_seconds
+        cur.execute(
+            """
+            SELECT 1 FROM payouts
+            WHERE status = 'sent' AND txid IS NOT NULL AND created_at >= ?
+              AND notes LIKE ?
+            LIMIT 1
+            """,
+            (since, f"%fp:{plan_fingerprint}%"),
+        )
+        return cur.fetchone() is not None
+
+    def record_payout_batch(
+        self,
+        plan_fingerprint: str,
+        txid: str,
+        total_satoshi: int,
+        payout_count: int,
+    ) -> None:
+        now = int(time.time())
+        self.meta_set("pool.payout.last_txid", txid)
+        self.meta_set("pool.payout.last_sent_at", str(now))
+        self.meta_set("pool.payout.last_plan_fingerprint", plan_fingerprint)
+        self.meta_set(
+            "pool.payout.last_batch",
+            json.dumps(
+                {
+                    "txid": txid,
+                    "sent_at": now,
+                    "total_satoshi": total_satoshi,
+                    "payout_count": payout_count,
+                    "plan_fingerprint": plan_fingerprint,
+                }
+            ),
+        )
 
     def mark_payout_failed(self, payout_id: int, reason: str = "") -> None:
         """

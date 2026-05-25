@@ -1,10 +1,11 @@
 [Unit]
-Description=Run Byze pool payout check every 6 hours
+Description=Run Byze pool payout every 30 minutes
 
 [Timer]
-OnCalendar=*-*-* 00,06,12,18:00:00
+OnBootSec=5min
+OnUnitActiveSec=30min
+AccuracySec=1min
 Persistent=true
-RandomizedDelaySec=300
 
 [Install]
 WantedBy=timers.target
