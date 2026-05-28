@@ -28,6 +28,25 @@ import httpx
 
 from pool_db import PoolDatabase
 
+# Mature coinbase outputs using HD taproot descriptors (tr([...]) / rawtr(...)) report
+# spendable in listunspent but fail coin-control send with RPC -25.
+UTXO_DESCRIPTOR_PREFIX_BLOCKED = ("tr([", "rawtr(")
+# Descriptors observed to sign reliably in poolwallet (fee wallet uses quantum_program).
+UTXO_DESCRIPTOR_PREFIX_ALLOWED = ("addr(", "quantum_program(")
+
+
+def load_dotenv_from_repo() -> None:
+    """Load byze-pool/.env when running outside systemd (timer sources it)."""
+    env_path = Path(__file__).resolve().parents[1] / ".env"
+    if not env_path.is_file():
+        return
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip())
+
 
 def env_str(name: str, default: str) -> str:
     return os.environ.get(name, default)
@@ -112,8 +131,7 @@ class ByzeRpc:
                 json=payload,
                 headers=headers,
             )
-        resp.raise_for_status()
-        return resp.json()
+        return _parse_rpc_response(resp, method)
 
     async def wallet_call(self, method: str, params: List[Any]) -> Dict[str, Any]:
         """Wallet RPC via /wallet/<name> path (Bitcoin-compatible)."""
@@ -123,12 +141,48 @@ class ByzeRpc:
         timeout = httpx.Timeout(self.timeout)
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(url, auth=(self.user, self.password), json=payload)
-        resp.raise_for_status()
-        return resp.json()
+        return _parse_rpc_response(resp, method)
 
 
 def sat_to_byz(sat: int) -> str:
-    return format(Decimal(sat) / Decimal(100_000_000), "f")
+    return format(
+        (Decimal(sat) / Decimal(100_000_000)).quantize(Decimal("0.00000001")),
+        "f",
+    )
+
+
+def _parse_rpc_response(resp: httpx.Response, method: str) -> Dict[str, Any]:
+    try:
+        data = resp.json()
+    except Exception as exc:
+        resp.raise_for_status()
+        raise RuntimeError(f"RPC {method}: non-JSON HTTP {resp.status_code}") from exc
+    if data.get("error"):
+        err = data["error"]
+        code = err.get("code")
+        msg = err.get("message") or str(err)
+        raise RuntimeError(f"RPC {method} failed ({code}): {msg}")
+    if resp.status_code >= 400:
+        raise RuntimeError(f"RPC {method}: HTTP {resp.status_code}")
+    return data
+
+
+def utxo_descriptor_allows_manual_spend(desc: str) -> bool:
+    d = (desc or "").strip()
+    if not d:
+        return False
+    if d.startswith(UTXO_DESCRIPTOR_PREFIX_BLOCKED):
+        return False
+    return d.startswith(UTXO_DESCRIPTOR_PREFIX_ALLOWED)
+
+
+def fee_reserve_for_inputs(
+    n_inputs: int,
+    base_byz: Decimal,
+    per_input_byz: Decimal,
+) -> Decimal:
+    n = max(1, n_inputs)
+    return base_byz + (per_input_byz * Decimal(n))
 
 
 def byz_to_sat(amount_byz: Decimal) -> int:
@@ -192,22 +246,154 @@ async def address_is_solvable(rpc: ByzeRpc, address: str, cache: Dict[str, bool]
     return ok
 
 
-async def list_spendable_utxos(rpc: ByzeRpc, min_conf: int = 100) -> List[Dict[str, Any]]:
-    res = await rpc.wallet_call("listunspent", [min_conf, 9999999])
-    if res.get("error"):
-        raise RuntimeError(f"listunspent error: {res['error']}")
+def utxo_required_confirmations(
+    utxo: Dict[str, Any],
+    *,
+    coinbase_maturity: int,
+    change_min_conf: int,
+    coinbase_amount_byz: Decimal,
+) -> int:
+    """Large outputs are treated as coinbase; change/consolidation may spend sooner."""
+    try:
+        amt = Decimal(str(utxo.get("amount", 0)))
+    except Exception:
+        amt = Decimal(0)
+    if amt >= coinbase_amount_byz:
+        return coinbase_maturity
+    return change_min_conf
+
+
+async def list_spendable_utxos(
+    rpc: ByzeRpc,
+    coinbase_maturity: int = 100,
+    change_min_conf: int = 1,
+    coinbase_amount_byz: Optional[Decimal] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Signable UTXOs for explicit coin control.
+
+    Uses listunspent(1) then per-UTXO confirmation rules so we do not rely on
+    listunspent(min_conf) alone (mature tr([...]) coinbases look spendable but fail send).
+    """
+    if coinbase_amount_byz is None:
+        coinbase_amount_byz = Decimal(env_str("POOL_PAYOUT_COINBASE_AMOUNT_BYZ", "5"))
+    res = await rpc.wallet_call("listunspent", [1, 9999999])
     utxos = res.get("result") or []
     solvable_cache: Dict[str, bool] = {}
     spendable: List[Dict[str, Any]] = []
+    skipped_immature = 0
+    skipped_blocked_desc = 0
+    skipped_unsolvable = 0
+    blocked_mature_byz = Decimal(0)
     for u in utxos:
         if not u.get("spendable") or u.get("locked"):
             continue
+        conf = int(u.get("confirmations") or 0)
+        desc = str(u.get("desc") or "")
+        need_conf = utxo_required_confirmations(
+            u,
+            coinbase_maturity=coinbase_maturity,
+            change_min_conf=change_min_conf,
+            coinbase_amount_byz=coinbase_amount_byz,
+        )
+        if conf < need_conf:
+            skipped_immature += 1
+            continue
+        if not utxo_descriptor_allows_manual_spend(desc):
+            skipped_blocked_desc += 1
+            blocked_mature_byz += Decimal(str(u.get("amount", 0)))
+            continue
         addr = str(u.get("address") or "")
         if addr and not await address_is_solvable(rpc, addr, solvable_cache):
+            skipped_unsolvable += 1
             continue
         spendable.append(u)
     spendable.sort(key=lambda u: (-float(u.get("amount", 0)), u.get("txid", ""), u.get("vout", 0)))
-    return spendable, len(utxos) - len(spendable)
+    stats = {
+        "skipped_immature": skipped_immature,
+        "skipped_blocked_descriptor": skipped_blocked_desc,
+        "blocked_mature_byz": str(blocked_mature_byz),
+        "skipped_unsolvable": skipped_unsolvable,
+        "signable_mature_byz": str(sum(Decimal(str(u.get("amount", 0))) for u in spendable)),
+        "signable_mature_count": len(spendable),
+    }
+    return spendable, stats
+
+
+async def consolidate_signable_utxos(
+    rpc: ByzeRpc,
+    utxos: List[Dict[str, Any]],
+    destination: str,
+    *,
+    coinbase_maturity: int,
+    change_min_conf: int,
+    coinbase_amount_byz: Decimal,
+    max_inputs: int,
+    fee_base_byz: Decimal,
+    fee_per_input_byz: Decimal,
+    logger: logging.Logger,
+    max_rounds: int = 8,
+) -> List[str]:
+    """
+    Merge small signable UTXOs into the pool treasury address (fewer, larger outputs).
+  Only touches change-sized outputs, never large coinbase-sized UTXOs.
+    """
+    if not destination or not utxos:
+        return []
+    small = [
+        u
+        for u in utxos
+        if Decimal(str(u.get("amount", 0))) < coinbase_amount_byz
+        and utxo_descriptor_allows_manual_spend(str(u.get("desc") or ""))
+    ]
+    if len(small) <= max_inputs + 2:
+        return []
+    txids: List[str] = []
+    remaining = sorted(small, key=lambda u: float(u.get("amount", 0)))
+    for _round in range(max_rounds):
+        if len(remaining) <= max_inputs:
+            break
+        batch = remaining[-max_inputs:]
+        total = sum(Decimal(str(u["amount"])) for u in batch)
+        reserve = fee_reserve_for_inputs(len(batch), fee_base_byz, fee_per_input_byz)
+        pay_byz = total - reserve
+        if pay_byz <= 0:
+            break
+        txid = await send_to_address(
+            rpc,
+            destination,
+            str(pay_byz),
+            batch,
+            min_conf=change_min_conf,
+        )
+        txids.append(txid)
+        used = {(u["txid"], int(u["vout"])) for u in batch}
+        remaining = [u for u in remaining if (u["txid"], int(u["vout"])) not in used]
+        log_event(
+            logger,
+            "payout_consolidate",
+            txid=txid,
+            inputs=len(batch),
+            pay_byz=str(pay_byz),
+            remaining_utxos=len(remaining),
+        )
+    return txids
+
+
+def estimate_max_payable_byz(
+    utxos: List[Dict[str, Any]],
+    max_inputs: int,
+    fee_base_byz: Decimal,
+    fee_per_input_byz: Decimal,
+) -> Decimal:
+    """Upper bound on BYZ payable from signable UTXOs (greedy largest-first batches)."""
+    if not utxos:
+        return Decimal(0)
+    ordered = sorted(utxos, key=lambda u: -float(u.get("amount", 0)))
+    total_in = sum(Decimal(str(u.get("amount", 0))) for u in ordered)
+    n_batches = max(1, (len(ordered) + max_inputs - 1) // max_inputs)
+    reserve = fee_reserve_for_inputs(max_inputs, fee_base_byz, fee_per_input_byz) * Decimal(n_batches)
+    return max(Decimal(0), total_in - reserve)
 
 
 def select_utxos_for_amount(
@@ -248,18 +434,29 @@ async def send_to_address(
     address: str,
     amount_byz: str,
     inputs: List[Dict[str, Any]],
+    *,
+    min_conf: int,
 ) -> str:
-    options = {
-        "add_inputs": False,
-        "inputs": [{"txid": u["txid"], "vout": int(u["vout"])} for u in inputs],
-        "add_to_wallet": True,
-    }
-    res = await rpc.wallet_call(
-        "send",
-        [{address: amount_byz}, None, "unset", None, options],
-    )
-    if res.get("error"):
-        raise RuntimeError(f"send error: {res['error']}")
+    amount_byz = str(Decimal(amount_byz).quantize(Decimal("0.00000001")))
+    outputs = [{address: amount_byz}]
+
+    async def _send(options: Dict[str, Any]) -> Dict[str, Any]:
+        return await rpc.wallet_call("send", [outputs, None, "unset", None, options])
+
+    options: Dict[str, Any] = {"add_to_wallet": True, "minconf": min_conf}
+    if inputs:
+        options["add_inputs"] = False
+        options["inputs"] = [{"txid": u["txid"], "vout": int(u["vout"])} for u in inputs]
+        try:
+            res = await _send(options)
+        except RuntimeError as exc:
+            # Retry without coin control only when inputs cannot cover amount+fee (not signing errors).
+            if "preselected coins" not in str(exc):
+                raise
+            res = await _send({"add_to_wallet": True, "minconf": min_conf})
+    else:
+        res = await _send(options)
+
     result = res.get("result")
     if isinstance(result, str):
         return result
@@ -288,15 +485,27 @@ async def main() -> int:
         help="Broadcast payouts (batched send with explicit coin control; not a single sendmany)",
     )
     ap.add_argument("--force", action="store_true", help="Skip duplicate-plan cooldown guard")
+    ap.add_argument(
+        "--consolidate",
+        action="store_true",
+        help="Merge excess signable UTXOs into POOL_FEE_WALLET before paying miners",
+    )
     args = ap.parse_args()
+
+    load_dotenv_from_repo()
 
     log_path = env_str("POOL_PAYOUT_LOG_PATH", str(Path(args.db).parent / "payout.log"))
     logger = setup_logging(log_path)
     lock_path = env_str("POOL_PAYOUT_LOCK_PATH", str(Path(args.db).parent / "payout.lock"))
     cooldown = env_int("POOL_PAYOUT_COOLDOWN_SECONDS", 1500)
     max_inputs = max(1, env_int("POOL_PAYOUT_MAX_INPUTS", 3))
-    fee_reserve_byz = Decimal(env_str("POOL_PAYOUT_FEE_RESERVE_BYZ", "0.1"))
+    fee_base_byz = Decimal(env_str("POOL_PAYOUT_FEE_RESERVE_BYZ", "0.05"))
+    fee_per_input_byz = Decimal(env_str("POOL_PAYOUT_FEE_PER_INPUT_BYZ", "0.05"))
     coinbase_maturity = env_int("POOL_COINBASE_MATURITY", 100)
+    change_min_conf = env_int("POOL_PAYOUT_CHANGE_MINCONF", 1)
+    coinbase_amount_byz = Decimal(env_str("POOL_PAYOUT_COINBASE_AMOUNT_BYZ", "5"))
+    consolidate_before = args.consolidate or env_int("POOL_PAYOUT_CONSOLIDATE_BEFORE", 0) == 1
+    treasury = env_str("POOL_FEE_WALLET", "").strip()
 
     db = PoolDatabase(
         args.db,
@@ -361,14 +570,52 @@ async def main() -> int:
             if not winfo.get("quantum_can_sign"):
                 raise RuntimeError("poolwallet quantum_can_sign=false (unlock wallet or fix quantum keys)")
 
-            utxos, skipped_unsolvable = await list_spendable_utxos(rpc, min_conf=coinbase_maturity)
+            utxos, utxo_stats = await list_spendable_utxos(
+                rpc,
+                coinbase_maturity=coinbase_maturity,
+                change_min_conf=change_min_conf,
+                coinbase_amount_byz=coinbase_amount_byz,
+            )
+            skipped_unsolvable = int(utxo_stats.get("skipped_unsolvable") or 0)
             log_event(
                 logger,
                 "payout_utxos",
                 count=len(utxos),
-                skipped_unsolvable=skipped_unsolvable,
                 max_inputs_per_tx=max_inputs,
+                change_min_conf=change_min_conf,
+                coinbase_maturity=coinbase_maturity,
+                **utxo_stats,
             )
+            if consolidate_before and treasury:
+                await consolidate_signable_utxos(
+                    rpc,
+                    utxos,
+                    treasury,
+                    coinbase_maturity=coinbase_maturity,
+                    change_min_conf=change_min_conf,
+                    coinbase_amount_byz=coinbase_amount_byz,
+                    max_inputs=max_inputs,
+                    fee_base_byz=fee_base_byz,
+                    fee_per_input_byz=fee_per_input_byz,
+                    logger=logger,
+                )
+                utxos, utxo_stats = await list_spendable_utxos(
+                    rpc,
+                    coinbase_maturity=coinbase_maturity,
+                    change_min_conf=change_min_conf,
+                    coinbase_amount_byz=coinbase_amount_byz,
+                )
+                skipped_unsolvable = int(utxo_stats.get("skipped_unsolvable") or 0)
+                log_event(logger, "payout_utxos_after_consolidate", count=len(utxos), **utxo_stats)
+            if int(utxo_stats.get("skipped_blocked_descriptor") or 0) > 0:
+                print(
+                    "Warning: "
+                    f"{utxo_stats['skipped_blocked_descriptor']} mature UTXO(s) "
+                    f"({utxo_stats['blocked_mature_byz']} BYZ) use tr/rawtr descriptors that "
+                    "fail coin-control signing; excluded from payout selection. "
+                    "Repair poolwallet or migrate those outputs before they can fund payouts.",
+                    file=sys.stderr,
+                )
             if skipped_unsolvable:
                 print(
                     f"Warning: skipped {skipped_unsolvable} UTXO(s) with ismine but solvable=false "
@@ -376,10 +623,31 @@ async def main() -> int:
                     file=sys.stderr,
                 )
             if not utxos:
-                raise RuntimeError("no solvable spendable UTXOs in poolwallet")
+                raise RuntimeError(
+                    "no signable mature UTXOs in poolwallet "
+                    f"(signable mature balance {utxo_stats.get('signable_mature_byz', '0')} BYZ; "
+                    f"blocked mature {utxo_stats.get('blocked_mature_byz', '0')} BYZ)"
+                )
 
             note = f"{args.notes or 'scheduled payout'} fp:{fp}"
             remaining_utxos = list(utxos)
+            plan_total_byz = Decimal(sat_to_byz(total_sat))
+            capacity_byz = estimate_max_payable_byz(
+                remaining_utxos, max_inputs, fee_base_byz, fee_per_input_byz
+            )
+            if plan_total_byz > capacity_byz:
+                log_event(
+                    logger,
+                    "payout_liquidity_partial",
+                    plan_total_byz=str(plan_total_byz),
+                    capacity_byz=str(capacity_byz),
+                    signable_mature_byz=utxo_stats.get("signable_mature_byz"),
+                )
+                print(
+                    f"Note: planned {plan_total_byz} BYZ exceeds signable wallet capacity ~{capacity_byz} BYZ; "
+                    "will partial-pay or defer until more outputs mature (no failed reserve).",
+                    file=sys.stderr,
+                )
 
             for wallet, owed_sat in plan:
                 owed_byz = Decimal(sat_to_byz(owed_sat))
@@ -412,7 +680,8 @@ async def main() -> int:
                     print(f"Skip {wallet}: no UTXOs left in poolwallet", file=sys.stderr)
                     continue
 
-                sendable_byz = input_total_byz - fee_reserve_byz
+                reserve_byz = fee_reserve_for_inputs(len(inputs), fee_base_byz, fee_per_input_byz)
+                sendable_byz = input_total_byz - reserve_byz
                 if sendable_byz <= 0:
                     log_event(
                         logger,
@@ -421,10 +690,10 @@ async def main() -> int:
                         owed_satoshi=owed_sat,
                         reason="inputs_below_fee_reserve",
                         input_total_byz=str(input_total_byz),
-                        fee_reserve_byz=str(fee_reserve_byz),
+                        fee_reserve_byz=str(reserve_byz),
                     )
                     print(
-                        f"Skip {wallet}: input total {input_total_byz} BYZ below fee reserve {fee_reserve_byz} BYZ",
+                        f"Skip {wallet}: input total {input_total_byz} BYZ below fee reserve {reserve_byz} BYZ",
                         file=sys.stderr,
                     )
                     continue
@@ -459,7 +728,22 @@ async def main() -> int:
                     payout_id=pid,
                 )
                 try:
-                    txid = await send_to_address(rpc, wallet, sat_to_byz(pay_sat), inputs)
+                    send_min_conf = min(
+                        utxo_required_confirmations(
+                            u,
+                            coinbase_maturity=coinbase_maturity,
+                            change_min_conf=change_min_conf,
+                            coinbase_amount_byz=coinbase_amount_byz,
+                        )
+                        for u in inputs
+                    )
+                    txid = await send_to_address(
+                        rpc,
+                        wallet,
+                        sat_to_byz(pay_sat),
+                        inputs,
+                        min_conf=send_min_conf,
+                    )
                 except Exception as send_exc:
                     db.mark_payout_failed(pid, reason=f"send failed: {send_exc}")
                     payout_ids.remove(pid)
@@ -495,7 +779,20 @@ async def main() -> int:
                     )
 
             if not txids:
-                raise RuntimeError("no payout transactions were broadcast (all recipients skipped or failed)")
+                log_event(
+                    logger,
+                    "payout_skip",
+                    reason="liquidity_wait",
+                    plan_fingerprint=fp,
+                    signable_mature_byz=utxo_stats.get("signable_mature_byz"),
+                    blocked_mature_byz=utxo_stats.get("blocked_mature_byz"),
+                )
+                print(
+                    "No payout broadcast: insufficient signable wallet liquidity (waiting for maturity). "
+                    "Miner balances stay credited in the pool DB.",
+                    file=sys.stderr,
+                )
+                return 0
 
             db.record_payout_batch(fp, txids[0], sent_sat, len(txids))
     except Exception as exc:

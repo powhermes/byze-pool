@@ -118,6 +118,10 @@ def create_api_app(db: "PoolDatabase", adapter: Optional[Any] = None) -> FastAPI
             raise HTTPException(status_code=429, detail="rate limited")
         _bucket[ip] = (tokens - 1.0, now)
 
+    async def _db_call(func: Any, *args: Any, **kwargs: Any) -> Any:
+        """Run blocking pool DB work off the asyncio loop (stratum shares stay responsive)."""
+        return await asyncio.to_thread(func, *args, **kwargs)
+
     def _live_workers() -> List[Dict[str, Any]]:
         if not adapter:
             return []
@@ -139,10 +143,11 @@ def create_api_app(db: "PoolDatabase", adapter: Optional[Any] = None) -> FastAPI
         net = await network_snapshot()
         nd = net.get("difficulty")
         try:
-            db.update_luck_meta(float(nd) if nd is not None else None)
+            await _db_call(db.update_luck_meta, float(nd) if nd is not None else None)
         except Exception:
             pass
-        pool_stats = db.get_extended_stats(
+        pool_stats = await _db_call(
+            db.get_extended_stats,
             connected_miners=len(adapter.clients) if adapter else 0,
             live_workers=_live_workers(),
         )
@@ -172,8 +177,8 @@ def create_api_app(db: "PoolDatabase", adapter: Optional[Any] = None) -> FastAPI
     ) -> JSONResponse:
         _auth_check(x_pool_api_key, api_key)
         _rate_limit(_client_ip(x_forwarded_for))
-        summary = db.miner_summary(wallet)
-        summary["workers"] = db.miner_workers(wallet)
+        summary = await _db_call(db.miner_summary, wallet)
+        summary["workers"] = await _db_call(db.miner_workers, wallet)
         return JSONResponse(summary)
 
     @app.get("/api/pool/miner/{wallet}/workers")
@@ -182,7 +187,8 @@ def create_api_app(db: "PoolDatabase", adapter: Optional[Any] = None) -> FastAPI
         x_forwarded_for: Optional[str] = Header(default=None, alias="X-Forwarded-For"),
     ) -> JSONResponse:
         _rate_limit(_client_ip(x_forwarded_for))
-        return JSONResponse({"wallet": wallet, "workers": db.miner_workers(wallet)})
+        workers = await _db_call(db.miner_workers, wallet)
+        return JSONResponse({"wallet": wallet, "workers": workers})
 
     @app.get("/api/pool/miner/{wallet}/estimate")
     async def pool_miner_estimate(
@@ -190,7 +196,7 @@ def create_api_app(db: "PoolDatabase", adapter: Optional[Any] = None) -> FastAPI
         x_forwarded_for: Optional[str] = Header(default=None, alias="X-Forwarded-For"),
     ) -> JSONResponse:
         _rate_limit(_client_ip(x_forwarded_for))
-        est = db.miner_estimate(wallet, min_payout, block_reward_est)
+        est = await _db_call(db.miner_estimate, wallet, min_payout, block_reward_est)
         return JSONResponse(est)
 
     @app.get("/api/pool/miner/{wallet}/payouts")
@@ -202,8 +208,9 @@ def create_api_app(db: "PoolDatabase", adapter: Optional[Any] = None) -> FastAPI
     ) -> JSONResponse:
         _rate_limit(_client_ip(x_forwarded_for))
         limit = min(max(1, limit), 500)
-        rows = [enrich_payout(r) for r in db.list_payouts_for_wallet(wallet, limit, offset)]
-        return JSONResponse({"wallet": wallet, "payouts": rows, "limit": limit, "offset": offset})
+        rows = await _db_call(db.list_payouts_for_wallet, wallet, limit, offset)
+        payouts = [enrich_payout(r) for r in rows]
+        return JSONResponse({"wallet": wallet, "payouts": payouts, "limit": limit, "offset": offset})
 
     @app.get("/api/pool/miners")
     async def pool_miners(
@@ -212,7 +219,8 @@ def create_api_app(db: "PoolDatabase", adapter: Optional[Any] = None) -> FastAPI
         x_forwarded_for: Optional[str] = Header(default=None, alias="X-Forwarded-For"),
     ) -> JSONResponse:
         _rate_limit(_client_ip(x_forwarded_for))
-        return JSONResponse({"miners": db.list_top_miners(window, limit), "window_seconds": window})
+        miners = await _db_call(db.list_top_miners, window, limit)
+        return JSONResponse({"miners": miners, "window_seconds": window})
 
     @app.get("/api/pool/blocks")
     async def pool_blocks(
@@ -225,7 +233,8 @@ def create_api_app(db: "PoolDatabase", adapter: Optional[Any] = None) -> FastAPI
         _rate_limit(_client_ip(x_forwarded_for))
         limit = min(max(1, limit), 500)
         offset = max(0, offset)
-        blocks = [enrich_block(r) for r in db.list_blocks(limit=limit, offset=offset)]
+        rows = await _db_call(db.list_blocks, limit, offset)
+        blocks = [enrich_block(r) for r in rows]
         return JSONResponse({"blocks": blocks, "limit": limit, "offset": offset})
 
     @app.get("/api/pool/blocks/{height}")
@@ -234,7 +243,8 @@ def create_api_app(db: "PoolDatabase", adapter: Optional[Any] = None) -> FastAPI
         x_forwarded_for: Optional[str] = Header(default=None, alias="X-Forwarded-For"),
     ) -> JSONResponse:
         _rate_limit(_client_ip(x_forwarded_for))
-        for row in db.list_blocks(limit=500, offset=0):
+        rows = await _db_call(db.list_blocks, 500, 0)
+        for row in rows:
             if int(row.get("height", -1)) == height:
                 return JSONResponse(enrich_block(row))
         raise HTTPException(status_code=404, detail="block not found")
@@ -252,9 +262,10 @@ def create_api_app(db: "PoolDatabase", adapter: Optional[Any] = None) -> FastAPI
         limit = min(max(1, limit), 500)
         offset = max(0, offset)
         if wallet:
-            payouts = [enrich_payout(r) for r in db.list_payouts_for_wallet(wallet, limit, offset)]
+            rows = await _db_call(db.list_payouts_for_wallet, wallet, limit, offset)
         else:
-            payouts = [enrich_payout(r) for r in db.list_payouts(limit=limit, offset=offset)]
+            rows = await _db_call(db.list_payouts, limit, offset)
+        payouts = [enrich_payout(r) for r in rows]
         return JSONResponse({"payouts": payouts, "limit": limit, "offset": offset})
 
     @app.get("/api/pool/rounds")
@@ -264,9 +275,10 @@ def create_api_app(db: "PoolDatabase", adapter: Optional[Any] = None) -> FastAPI
         x_forwarded_for: Optional[str] = Header(default=None, alias="X-Forwarded-For"),
     ) -> JSONResponse:
         _rate_limit(_client_ip(x_forwarded_for))
-        return JSONResponse(
-            {"rounds": db.list_rounds(min(max(1, limit), 500), max(0, offset)), "limit": limit, "offset": offset}
-        )
+        lim = min(max(1, limit), 500)
+        off = max(0, offset)
+        rounds = await _db_call(db.list_rounds, lim, off)
+        return JSONResponse({"rounds": rounds, "limit": limit, "offset": offset})
 
     @app.get("/api/pool/rounds/active")
     async def pool_rounds_active(

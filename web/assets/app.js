@@ -175,10 +175,47 @@ function statCard(label, value, sub = "") {
   return d;
 }
 
-async function apiGet(path) {
-  const r = await fetch(API + path, { cache: "no-store", headers: { Accept: "application/json" } });
-  if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
-  return r.json();
+async function apiGet(path, opts = {}) {
+  const retries = opts.retries ?? 3;
+  const delayMs = opts.delayMs ?? 2000;
+  let lastErr;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      const r = await fetch(API + path, { cache: "no-store", headers: { Accept: "application/json" } });
+      if (r.status === 429 && attempt + 1 < retries) {
+        await new Promise((res) => setTimeout(res, delayMs));
+        continue;
+      }
+      if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
+      return r.json();
+    } catch (err) {
+      lastErr = err;
+      if (attempt + 1 < retries) await new Promise((res) => setTimeout(res, delayMs));
+    }
+  }
+  throw lastErr;
+}
+
+function fillTable(box, headers, rowHtmlList) {
+  const tbl = document.createElement("table");
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  headers.forEach((h) => {
+    const th = document.createElement("th");
+    th.textContent = h;
+    headRow.appendChild(th);
+  });
+  thead.appendChild(headRow);
+  const tbody = document.createElement("tbody");
+  rowHtmlList.forEach((html) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = html;
+    tbody.appendChild(tr);
+  });
+  tbl.appendChild(thead);
+  tbl.appendChild(tbody);
+  box.innerHTML = "";
+  box.appendChild(tbl);
 }
 
 /* ── live feed ─────────────────────────────────────────── */
@@ -613,33 +650,38 @@ function mountPayments(root) {
 async function loadPayments() {
   const box = $("#pay-table");
   if (!box) return;
+  const slowTimer = setTimeout(() => {
+    if (box.querySelector(".pulse")) {
+      box.innerHTML = '<p class="empty pulse">Loading payouts (pool may be busy)…</p>';
+    }
+  }, 4000);
   try {
-    const data = await apiGet("/payouts?limit=50");
+    const data = await apiGet("/payouts?limit=50", { retries: 4, delayMs: 2500 });
     const payouts = data.payouts || [];
     if (!payouts.length) {
       box.innerHTML = '<p class="empty">No payouts yet</p>';
       return;
     }
-    const tbl = document.createElement("table");
-    tbl.innerHTML = "<tr><th>When</th><th>Wallet</th><th>Amount</th><th>Status</th><th>Tx</th></tr>";
-    payouts.forEach((p) => {
+    const rows = payouts.map((p) => {
       const tx =
         p.txid && p.explorer_url
           ? `<a href="${p.explorer_url}" target="_blank" rel="noopener">${shortAddr(p.txid, 12)}</a>`
-          : "—";
-      const tr = document.createElement("tr");
-      tr.innerHTML = `
+          : p.txid
+            ? shortAddr(p.txid, 12)
+            : "—";
+      return `
         <td>${fmtTs(p.created_at)}</td>
         <td class="mono"><a href="#/account/${encodeURIComponent(p.wallet)}">${shortAddr(p.wallet, 16)}</a></td>
         <td>${fmtSats(p.amount_satoshi)}</td>
         <td>${badge(p.status)}</td>
         <td>${tx}</td>`;
-      tbl.appendChild(tr);
     });
-    box.innerHTML = "";
-    box.appendChild(tbl);
+    fillTable(box, ["When", "Wallet", "Amount", "Status", "Tx"], rows);
   } catch (_) {
-    box.innerHTML = '<p class="empty">Failed to load payments</p>';
+    box.innerHTML =
+      '<p class="empty">Failed to load payments — the pool API is busy. <a href="javascript:location.reload()">Retry</a></p>';
+  } finally {
+    clearTimeout(slowTimer);
   }
 }
 

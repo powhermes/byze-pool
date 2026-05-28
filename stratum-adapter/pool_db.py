@@ -88,6 +88,7 @@ class PoolDatabase:
         cur.executescript(
             """
             PRAGMA journal_mode=WAL;
+            PRAGMA busy_timeout=10000;
             CREATE TABLE IF NOT EXISTS meta (
               k TEXT PRIMARY KEY,
               v TEXT NOT NULL

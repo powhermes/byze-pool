@@ -159,7 +159,32 @@ Routes:
 | `WS /api/pool/ws` | Live `pool.stats` events |
 | `GET /api/pool/admin/*` | Requires `X-Pool-Admin-Key` |
 
-Set `POOL_FEE_WALLET` to the pool treasury address (fee immature/confirmed credits). Reconcile:
+Set `POOL_FEE_WALLET` to the pool treasury address (fee immature/confirmed credits).
+
+### Payout wallet liquidity
+
+Scheduled payouts spend from `poolwallet` (`BYZE_RPC_WALLET`). The payout engine:
+
+- Skips `tr([...])` / `rawtr(...)` UTXOs (visible in `listunspent` but fail signing with RPC -25).
+- Uses only `addr(...)` and `quantum_program(...)` descriptors for coin control.
+- Applies `POOL_COINBASE_MATURITY` (default 100) to outputs ≥ `POOL_PAYOUT_COINBASE_AMOUNT_BYZ` (default 5 BYZ).
+- Applies `POOL_PAYOUT_CHANGE_MINCONF` (default 1) to smaller change/consolidation outputs.
+
+Check liquidity:
+
+```bash
+./.venv/bin/python3 scripts/pool-wallet-liquidity.py
+```
+
+Optional: merge many small change UTXOs into `POOL_FEE_WALLET` before paying (off by default):
+
+```bash
+./.venv/bin/python3 stratum-adapter/payouts.py --db "$POOL_SQLITE_PATH" --sendmany --consolidate --dry-run
+```
+
+If **blocked mature** balance is large, repair `poolwallet` / `byzed` taproot coinbase signing before those funds can pay miners. Large immature `addr(...)` coinbases unlock automatically after maturity.
+
+Reconcile:
 
 ```bash
 ./scripts/pool-reconcile.py --db "$POOL_SQLITE_PATH"

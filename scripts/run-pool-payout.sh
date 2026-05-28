@@ -8,5 +8,8 @@ VENV="$ROOT/.venv/bin/python"
 if [[ ! -x "$VENV" ]]; then
   VENV=python3
 fi
-cd "$ROOT/stratum-adapter"
-exec "$VENV" payouts.py --sendmany --notes "scheduled payout"
+DB="${POOL_SQLITE_PATH:-$ROOT/data/pool.db}"
+exec "$VENV" "$ROOT/stratum-adapter/payouts.py" \
+  --db "$DB" \
+  --sendmany \
+  --notes "scheduled payout"
