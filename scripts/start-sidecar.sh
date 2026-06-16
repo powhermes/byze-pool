@@ -15,7 +15,9 @@ if [[ ! -f ".env" ]]; then
 fi
 
 # shellcheck disable=SC1091
+set -a
 source ".env"
+set +a
 
 mkdir -p "${LOG_DIR}"
 

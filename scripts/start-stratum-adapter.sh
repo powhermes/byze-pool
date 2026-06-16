@@ -19,7 +19,9 @@ if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}")" 2>/dev/null; then
 fi
 
 # shellcheck disable=SC1091
+set -a
 source ".env"
+set +a
 
 mkdir -p "${LOG_DIR}"
 

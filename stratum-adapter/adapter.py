@@ -340,19 +340,57 @@ class ByzeStratumAdapter:
     async def refresh_job(self) -> None:
         # Pull a fresh GBT snapshot for miners; custom miners can map this into
         # their own RandomX nonce-search loop.
-        data = await self.call_byze_rpc("getblocktemplate", [{"rules": ["segwit"]}])
-        result = data.get("result", {})
-        self.job_counter += 1
-        self.current_job = {
-            "job_id": f"job-{self.job_counter}",
-            "height": result.get("height"),
-            "previousblockhash": result.get("previousblockhash"),
-            "bits": result.get("bits"),
-            "curtime": result.get("curtime"),
-            "target": result.get("target"),
-            "template": result,
-            "created_at": int(time.time()),
-        }
+        try:
+            data = await self.call_byze_rpc("getblocktemplate", [{"rules": ["segwit"]}])
+            result = data.get("result", {})
+            self.job_counter += 1
+            self.current_job = {
+                "job_id": f"job-{self.job_counter}",
+                "height": result.get("height"),
+                "previousblockhash": result.get("previousblockhash"),
+                "bits": result.get("bits"),
+                "curtime": result.get("curtime"),
+                "target": result.get("target"),
+                "template": result,
+                "created_at": int(time.time()),
+            }
+        except Exception as exc:
+            # Isolated seed nodes (private validation) may not satisfy getblocktemplate's
+            # "is not connected" guard. Fall back to a minimal job derived from chain RPC.
+            self.logger.warning("getblocktemplate failed; using fallback job: %s", exc)
+            chain = await self.call_byze_rpc("getblockchaininfo")
+            chain_info = chain.get("result", {}) if isinstance(chain, dict) else {}
+            blocks = int(chain_info.get("blocks") or 0)
+            height = blocks + 1
+            best = await self.call_byze_rpc("getbestblockhash")
+            prev_hash = str(best.get("result") or "")
+
+            bits = str(chain_info.get("bits") or "")
+            target = str(chain_info.get("target") or "")
+            base_time = int(chain_info.get("mediantime") or chain_info.get("time") or int(time.time()))
+            curtime = base_time + 1
+
+            # Version is stable for this relaunch; use a sensible default matching byze-miner smoke scripts.
+            template_version = 0x20000000
+            coinbasevalue = 5_000_000_000  # 50 BYZ
+
+            self.job_counter += 1
+            self.current_job = {
+                "job_id": f"job-{self.job_counter}",
+                "height": height,
+                "previousblockhash": prev_hash,
+                "bits": bits,
+                "curtime": curtime,
+                "target": target,
+                "template": {
+                    "version": template_version,
+                    "coinbasevalue": coinbasevalue,
+                    "height": height,
+                    "mintime": curtime,
+                    "rules": ["segwit"],
+                },
+                "created_at": int(time.time()),
+            }
         # Cache jobs by id for a short grace window so late submits can still validate.
         jid = str(self.current_job.get("job_id") or "")
         if jid:
