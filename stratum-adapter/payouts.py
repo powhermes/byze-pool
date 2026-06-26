@@ -623,11 +623,22 @@ async def main() -> int:
                     file=sys.stderr,
                 )
             if not utxos:
-                raise RuntimeError(
-                    "no signable mature UTXOs in poolwallet "
-                    f"(signable mature balance {utxo_stats.get('signable_mature_byz', '0')} BYZ; "
-                    f"blocked mature {utxo_stats.get('blocked_mature_byz', '0')} BYZ)"
+                log_event(
+                    logger,
+                    "payout_skip",
+                    reason="liquidity_wait",
+                    plan_fingerprint=fp,
+                    signable_mature_byz=utxo_stats.get("signable_mature_byz"),
+                    blocked_mature_byz=utxo_stats.get("blocked_mature_byz"),
                 )
+                print(
+                    "No payout broadcast: no signable mature UTXOs in poolwallet "
+                    f"(signable {utxo_stats.get('signable_mature_byz', '0')} BYZ; "
+                    f"blocked {utxo_stats.get('blocked_mature_byz', '0')} BYZ). "
+                    "Miner balances stay credited in the pool DB.",
+                    file=sys.stderr,
+                )
+                return 0
 
             note = f"{args.notes or 'scheduled payout'} fp:{fp}"
             remaining_utxos = list(utxos)

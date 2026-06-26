@@ -1,0 +1,35 @@
+server {
+    server_name pool.byze.org;
+
+    listen [::]:443 ssl ipv6only=on;
+    listen 443 ssl;
+
+    ssl_certificate /etc/letsencrypt/live/pool.byze.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/pool.byze.org/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+
+    root /var/www/byze-pool-web;
+    index maintenance.html;
+
+    location / {
+        try_files /maintenance.html =503;
+    }
+
+    location = /api/pool/healthz {
+        default_type application/json;
+        return 503 '{"ok":false,"status":"maintenance"}';
+    }
+
+    location /api/pool/ {
+        default_type application/json;
+        return 503 '{"error":"pool maintenance"}';
+    }
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name pool.byze.org;
+    return 301 https://$host$request_uri;
+}
