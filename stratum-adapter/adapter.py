@@ -173,6 +173,55 @@ class ByzeStratumAdapter:
         self.job_counter = 0
         self.ip_connections: Dict[str, int] = {}
         self.wallet_workers: Dict[str, int] = {}
+        self.coinbase_script_hex: str = ""
+
+    def _inject_coinbase_script(self, template: Dict[str, Any]) -> None:
+        if self.coinbase_script_hex:
+            template["coinbasescript"] = self.coinbase_script_hex
+
+    async def ensure_coinbase_script(self) -> None:
+        """Resolve POOL_COINBASE_SCRIPT_HEX or scriptPubKey for POOL_COINBASE_ADDRESS."""
+        if self.coinbase_script_hex:
+            return
+        direct = env_str("POOL_COINBASE_SCRIPT_HEX", "").strip().lower()
+        if direct:
+            self.coinbase_script_hex = direct
+            self.logger.info("coinbase script from POOL_COINBASE_SCRIPT_HEX (%d bytes)", len(direct) // 2)
+            return
+        addr = env_str("POOL_COINBASE_ADDRESS", "").strip()
+        if not addr:
+            self.logger.warning(
+                "POOL_COINBASE_ADDRESS unset; miners use legacy OP_1 coinbase "
+                "(rewards do not land in poolwallet — payouts cannot spend)"
+            )
+            return
+        wallet = env_str("BYZE_RPC_WALLET", "poolwallet")
+        url = self.byze_rpc_url.rstrip("/")
+        async with httpx.AsyncClient(timeout=self.byze_rpc_timeout) as client:
+            resp = await client.post(
+                f"{url}/wallet/{wallet}",
+                auth=(self.byze_rpc_user, self.byze_rpc_password),
+                json={"jsonrpc": "1.0", "id": 1, "method": "getaddressinfo", "params": [addr]},
+            )
+        resp.raise_for_status()
+        data = resp.json()
+        err = data.get("error")
+        if err:
+            raise RuntimeError(f"getaddressinfo({addr}) failed: {err}")
+        info = data.get("result") or {}
+        spk = str(info.get("scriptPubKey") or "").strip().lower()
+        if not spk:
+            raise RuntimeError(f"getaddressinfo({addr}) returned no scriptPubKey")
+        if not info.get("ismine"):
+            raise RuntimeError(f"POOL_COINBASE_ADDRESS {addr} is not owned by wallet {wallet}")
+        desc = str(info.get("desc") or "")
+        if desc.startswith(("tr(", "rawtr(")):
+            self.logger.warning(
+                "POOL_COINBASE_ADDRESS uses %s descriptor; prefer quantum_program/bech32m receive address",
+                desc.split("(")[0],
+            )
+        self.coinbase_script_hex = spk
+        self.logger.info("coinbase pays to %s script=%s...", addr, spk[:16])
 
     async def _notify_share_accepted(self, state: ClientState, difficulty_units: float) -> None:
         try:
@@ -344,6 +393,23 @@ class ByzeStratumAdapter:
             data = await self.call_byze_rpc("getblocktemplate", [{"rules": ["segwit"]}])
             result = data.get("result", {})
             self.job_counter += 1
+            template = dict(result)
+            # Miners build coinbase-only (empty) blocks, so the coinbase must claim
+            # exactly the block subsidy. GBT's coinbasevalue = subsidy + mempool fees;
+            # if we pass that through while the block omits the fee-paying txs, the node
+            # rejects every block with "bad-cb-amount, coinbase pays too much" and the
+            # chain stalls (height 10202 incident, 2026-06-26). Clamp to subsidy and drop
+            # the transaction list. Halving-safe: subsidy = coinbasevalue - sum(tx fees).
+            try:
+                full_value = int(result.get("coinbasevalue") or 0)
+                fee_total = sum(int(t.get("fee") or 0) for t in (result.get("transactions") or []))
+                subsidy = full_value - fee_total
+                if subsidy > 0:
+                    template["coinbasevalue"] = subsidy
+                template["transactions"] = []
+            except Exception as exc:
+                self.logger.warning("coinbase subsidy clamp failed; using raw template: %s", exc)
+            self._inject_coinbase_script(template)
             self.current_job = {
                 "job_id": f"job-{self.job_counter}",
                 "height": result.get("height"),
@@ -351,7 +417,7 @@ class ByzeStratumAdapter:
                 "bits": result.get("bits"),
                 "curtime": result.get("curtime"),
                 "target": result.get("target"),
-                "template": result,
+                "template": template,
                 "created_at": int(time.time()),
             }
         except Exception as exc:
@@ -375,6 +441,14 @@ class ByzeStratumAdapter:
             coinbasevalue = 5_000_000_000  # 50 BYZ
 
             self.job_counter += 1
+            fallback_template: Dict[str, Any] = {
+                "version": template_version,
+                "coinbasevalue": coinbasevalue,
+                "height": height,
+                "mintime": curtime,
+                "rules": ["segwit"],
+            }
+            self._inject_coinbase_script(fallback_template)
             self.current_job = {
                 "job_id": f"job-{self.job_counter}",
                 "height": height,
@@ -382,13 +456,7 @@ class ByzeStratumAdapter:
                 "bits": bits,
                 "curtime": curtime,
                 "target": target,
-                "template": {
-                    "version": template_version,
-                    "coinbasevalue": coinbasevalue,
-                    "height": height,
-                    "mintime": curtime,
-                    "rules": ["segwit"],
-                },
+                "template": fallback_template,
                 "created_at": int(time.time()),
             }
         # Cache jobs by id for a short grace window so late submits can still validate.
@@ -1052,6 +1120,10 @@ class ByzeStratumAdapter:
                     self.db.update_block_confirmations(bh, conf, "immature")
 
     async def run(self) -> None:
+        try:
+            await self.ensure_coinbase_script()
+        except Exception as exc:
+            self.logger.error("coinbase script resolution failed (continuing): %s", exc)
         try:
             await self.refresh_job()
         except Exception as exc:
